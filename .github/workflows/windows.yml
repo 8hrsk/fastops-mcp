@@ -50,6 +50,18 @@ jobs:
           go mod verify
       - run: go vet ./...
       - run: go test -count=1 -v ./...
+      - name: Benchmark file operations
+        run: |
+          go test -run '^$' -bench . -benchmem -benchtime=250ms -count=3 ./... | Tee-Object -FilePath benchmarks.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          '```text' | Add-Content $env:GITHUB_STEP_SUMMARY
+          Get-Content benchmarks.txt | Add-Content $env:GITHUB_STEP_SUMMARY
+          '```' | Add-Content $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmarks-${{ matrix.arch }}
+          path: benchmarks.txt
+          if-no-files-found: error
       - name: Build and verify PE architecture
         run: ./build.ps1 -Architecture $env:ARCH -Version $env:FASTOPS_EXPECT_VERSION
       - name: Test packaged MCP server over stdio

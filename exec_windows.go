@@ -149,6 +149,9 @@ func (w *workspace) run(ctx context.Context, in Command) (string, error) {
 	if err = attachAndResume(job, uint32(c.Process.Pid)); err != nil {
 		c.Process.Kill()
 		c.Wait()
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		return "", err
 	}
 	err = c.Wait()

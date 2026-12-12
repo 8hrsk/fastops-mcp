@@ -68,11 +68,24 @@ For the same four files, the default PowerShell table used 451 characters. Both 
 
 Search checks UTF-8 before returning matches. Traversal stops at 10,000 entries per directory, 100,000 total or excessive depth. Batch items use numbered sections. Failures are marked `error:`, with a partial summary or a tool error if all returned items failed.
 
+## Session controls
+
+- `exec_async` accepts the same arguments as `exec` and returns `job=1`. Call `job` with `{"id":1,"wait_ms":1000}` to poll or `{"id":1,"cancel":true}` to stop it. A completed command returns `done` followed by output, or an MCP error on failure. Jobs belong to one connection. Results expire after ten minutes or earlier if the 32-job store fills. The four-command limit and 120-second maximum still apply.
+- `metrics` takes `{}` and reports per-tool calls, errors, average milliseconds and output bytes. It stores no arguments. `async_run` measures command duration separately from submission. `outline_cache_hit` counts reused outline pages.
+- `batch` and `read_many` process up to four items concurrently and return them in order. Set `bytes` on either tool or on `read` to budget 256–16384 bytes of content plus continuation markers. Resume a batch by resending the indicated item and all following items. For a partially returned file, request its remaining range separately.
+- FastOps stores up to 128 read positions and 64 outline pages in memory. File identity, size and modification time validate read positions. Outline keys include a hash of the source bytes.
+
+### Access profiles
+
+Add `args = ["--profile", "readonly"]` under `[mcp_servers.fastops]` and restart the client. Choose `readonly` for file tools and metrics, `workspace` to also allow Git diff in trusted repositories, or `full` (the default) for all 14 tools. Profiles control which tools are registered. Programs launched in full mode inherit server permissions.
+
 ## GitHub Actions and releases
 
 [Windows CI](https://github.com/8hrsk/fastops-mcp/actions/workflows/windows.yml) runs on branch pushes, pull requests, new tags and manual runs. Separate x64 and ARM64 Windows runners build the ZIPs and run the MCP smoke tests against the extracted programs. The `windows-release` artifact contains both archives and `SHA256SUMS.txt`.
 
-To publish, push a new tag on a commit containing the workflow, for example `git tag v1.2.0` followed by `git push origin v1.2.0`. **Every new tag** triggers a release after both builds and checksum verification pass. The server reports the tag as its version. Branch builds and manual runs only produce artifacts.
+To publish, push a new tag on a commit containing the workflow, for example `git tag v1.2.1` followed by `git push origin v1.2.1`. **Every new tag** triggers a release after both builds and checksum verification pass. The server reports the tag as its version. Branch builds and manual runs only produce artifacts.
+
+Each architecture publishes a separate `benchmarks-*` artifact and a job summary for list, read and cached outline performance. Compare results on the same architecture. Hosted runner timings can vary.
 
 ## Build and verify on Windows
 

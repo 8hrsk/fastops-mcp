@@ -17,7 +17,7 @@ func testWorkspace(t testing.TB) *workspace {
 		t.Fatal(e)
 	}
 	t.Cleanup(func() { r.Close() })
-	return &workspace{root: r, slots: make(chan struct{}, 4)}
+	return newWorkspace(r, "full")
 }
 func TestWalkBoundsNestedDirectories(t *testing.T) {
 	m := fstest.MapFS{}

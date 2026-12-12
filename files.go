@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -22,16 +23,18 @@ const (
 )
 
 type Read struct {
+	Bytes  int    `json:"bytes,omitempty"`
 	Offset int64  `json:"offset,omitempty"`
 	Path   string `json:"path"`
 	Start  int    `json:"start,omitempty"`
 	Limit  int    `json:"limit,omitempty"`
 }
 type List struct {
-	Path  string `json:"path,omitempty"`
-	Glob  string `json:"glob,omitempty"`
-	Start int    `json:"start,omitempty"`
-	Limit int    `json:"limit,omitempty"`
+	budget int
+	Path   string `json:"path,omitempty"`
+	Glob   string `json:"glob,omitempty"`
+	Start  int    `json:"start,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
 }
 type Search struct {
 	Context int    `json:"context,omitempty"`
@@ -41,6 +44,7 @@ type Search struct {
 	List
 }
 type item struct {
+	Bytes   int    `json:"bytes,omitempty"`
 	Context int    `json:"context,omitempty"`
 	All     bool   `json:"all,omitempty"`
 	Offset  int64  `json:"offset,omitempty"`
@@ -50,12 +54,14 @@ type item struct {
 	List
 }
 type Batch struct {
+	Bytes int    `json:"bytes,omitempty"`
 	Items []item `json:"items"`
 }
 
 type page struct {
 	strings.Builder
 	start, limit, seen, count int
+	budget                    int
 }
 
 func newPage(start, limit, def int) (*page, error) {
@@ -72,11 +78,14 @@ func newPage(start, limit, def int) (*page, error) {
 }
 
 func (p *page) add(s string) bool {
+	if p.budget == 0 {
+		p.budget = maxBytes
+	}
 	p.seen++
 	if p.seen < p.start {
 		return true
 	}
-	if p.count >= p.limit || (p.count > 0 && p.Len()+len(s)+1 > maxBytes) {
+	if p.count >= p.limit || (p.count > 0 && p.Len()+len(s)+1 > p.budget) {
 		fmt.Fprintf(p, "\n[next start=%d]", p.seen)
 		return false
 	}
@@ -130,6 +139,7 @@ func (w *workspace) list(ctx context.Context, in List) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	p.budget = in.budget
 	name, err := w.local(in.Path)
 	if err != nil {
 		return "", err
@@ -172,6 +182,7 @@ func (w *workspace) search(ctx context.Context, in Search) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	p.budget = in.budget
 	name, err := w.local(in.Path)
 	if err != nil {
 		return "", err
@@ -266,28 +277,61 @@ func (w *workspace) batch(ctx context.Context, b Batch) (string, error) {
 	if len(b.Items) < 1 || len(b.Items) > 12 {
 		return "", fmt.Errorf("expected 1..12 items")
 	}
+	budget, e := fileBudget(b.Bytes)
+	if e != nil {
+		return "", e
+	}
+	type result struct {
+		text string
+		err  error
+	}
+	results := make([]result, len(b.Items))
+	var group sync.WaitGroup
+	// Bound simultaneous file work across all batches and preserve caller order.
+	for i, it := range b.Items {
+		select {
+		case w.fileSlots <- struct{}{}:
+		case <-ctx.Done():
+			group.Wait()
+			return "", ctx.Err()
+		}
+		group.Go(func() {
+			defer func() { <-w.fileSlots }()
+			var s string
+			var err error
+			it.budget = budget
+			switch it.Op {
+			case "read":
+				size := budget
+				if it.Bytes != 0 {
+					size = min(it.Bytes, budget)
+				}
+				s, err = w.read(ctx, Read{Bytes: size, Path: it.Path, Start: it.Start, Limit: it.Limit, Offset: it.Offset})
+			case "list":
+				s, err = w.list(ctx, it.List)
+			case "search":
+				s, err = w.search(ctx, Search{Query: it.Query, Regex: it.Regex, List: it.List, Context: it.Context, All: it.All})
+			default:
+				err = fmt.Errorf("unknown file operation")
+			}
+			results[i] = result{s, err}
+		})
+	}
+	group.Wait()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	var out strings.Builder
 	failed, done := 0, 0
-	for i, it := range b.Items {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		var s string
-		var err error
-		switch it.Op {
-		case "read":
-			s, err = w.read(ctx, Read{Path: it.Path, Start: it.Start, Limit: it.Limit, Offset: it.Offset})
-		case "list":
-			s, err = w.list(ctx, it.List)
-		case "search":
-			s, err = w.search(ctx, Search{Query: it.Query, Regex: it.Regex, List: it.List, Context: it.Context, All: it.All})
-		default:
-			err = fmt.Errorf("unknown file operation")
-		}
+	for i, r := range results {
+		s, err := r.text, r.err
 		if err != nil {
-			s = "error: " + err.Error()
+			s = "error: " + clip(err.Error(), 1024)
 		}
-		if i > 0 && out.Len()+len(s)+10 > maxBytes {
+		if i == 0 && len(s) > budget+256 {
+			return "", fmt.Errorf("first result exceeds batch budget; increase bytes or reduce context")
+		}
+		if i > 0 && out.Len()+len(s)+10 > budget {
 			fmt.Fprintf(&out, "[resume at item %d]", i+1)
 			break
 		}

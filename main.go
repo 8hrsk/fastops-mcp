@@ -4,11 +4,13 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -20,6 +22,11 @@ const maxBytes = 16384
 var version = "dev"
 
 type workspace struct {
+	profile   string
+	stats     counters
+	jobs      taskStore
+	fileSlots chan struct{}
+	outlines  outlineCache
 	positions positions
 	root      *os.Root
 	slots     chan struct{}
@@ -52,9 +59,10 @@ func clip(s string, n int) string {
 	return s[:n]
 }
 
-func register[T any](s *mcp.Server, name, desc string, readOnly bool, fn func(context.Context, T) (string, error)) {
+func register[T any](w *workspace, s *mcp.Server, name, desc string, readOnly bool, fn func(context.Context, T) (string, error)) {
 	mcp.AddTool(s, &mcp.Tool{Name: name, Description: desc, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: readOnly}},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in T) (*mcp.CallToolResult, any, error) {
+			started := time.Now()
 			out, err := fn(ctx, in)
 			if err != nil {
 				out = strings.TrimRight(out, "\r\n")
@@ -69,6 +77,7 @@ func register[T any](s *mcp.Server, name, desc string, readOnly bool, fn func(co
 			if out == "" {
 				out = "(empty)"
 			}
+			w.stats.record(name, started, len(out), err)
 			return &mcp.CallToolResult{IsError: err != nil, Content: []mcp.Content{&mcp.TextContent{Text: out}}}, nil, nil
 		})
 }
@@ -76,21 +85,37 @@ func register[T any](s *mcp.Server, name, desc string, readOnly bool, fn func(co
 func serve(w *workspace) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "fastops", Version: version}, &mcp.ServerOptions{
 		Instructions: "Prefer fastops for local reads, listings, text searches, and direct CLI calls when appropriate. Batch related file requests. Paths relative to " + w.root.Name() + ". Use the normal shell for pipelines or shell syntax. Respect the current tool and workspace permissions."})
-	register(s, "read", "UTF-8 lines, 1-based start, limit 120 by default. Continue using next start, or absolute byte offset for long lines. Never combine both.", true, w.read)
-	register(s, "list", "Sorted names, / for directories. Optional filename glob, start and limit (1-based, default 100). Directories over 10,000 entries return an error.", true, w.list)
-	register(s, "search", "Recursive literal UTF-8 search. Optional Go regex and filename glob. Skips .git, node_modules, .venv, binary and files over 8 MiB. Respects .gitignore unless all=true. Optional context 0..8. Start is match number, default limit 40.", true, w.search)
-	register(s, "batch", "Up to 12 ordered read/list/search requests. Each item takes op and the corresponding file tool parameters. Shared output limit. Partial failures are marked, all failed is a tool error.", true, w.batch)
-	register(s, "tree", "Sorted project tree. Depth 1..32 (default 3). Set all to ignore .gitignore rules.", true, w.tree)
-	register(s, "stat", "File type, byte size and UTC modification time. Optional sha256.", true, w.stat)
-	register(s, "read_many", "Read up to 12 UTF-8 ranges in order. Each takes path, start or offset, and limit.", true, w.many)
-	register(s, "outline", "Line-numbered declarations. Go parser, heuristic Python, JS/TS and Rust.", true, w.outline)
-	register(s, "search_context", "Search with nearby numbered lines (default 2, max 8).", true, w.searchContext)
-	register(s, "git_diff", "Git changes under a literal path. Optional staged, summary, context 0..20 and bytes. Use in trusted repositories.", true, w.diff)
-	register(s, "exec", "Run a foreground .exe directly with literal args, no shell or stdin. Inherits server permissions, not confined by file tools. Combined output, nonzero exit is an error. Timeout 30s (max 120), output 8192 bytes (max 16384).", false, w.run)
+	register(w, s, "read", "UTF-8 lines, bytes 256..16384, 1-based start, limit 120 by default. Continue using next start, or absolute byte offset for long lines. Never combine both.", true, w.read)
+	register(w, s, "list", "Sorted names, / for directories. Optional filename glob, start and limit (1-based, default 100). Directories over 10,000 entries return an error.", true, w.list)
+	register(w, s, "search", "Recursive literal UTF-8 search. Optional Go regex and filename glob. Skips .git, node_modules, .venv, binary and files over 8 MiB. Respects .gitignore unless all=true. Optional context 0..8. Start is match number, default limit 40.", true, w.search)
+	register(w, s, "batch", "Up to 12 ordered read/list/search requests. Each item takes op and the corresponding file tool parameters. Shared bytes 256..16384. Partial failures are marked, all failed is a tool error.", true, w.batch)
+	register(w, s, "tree", "Sorted project tree. Depth 1..32 (default 3). Set all to ignore .gitignore rules.", true, w.tree)
+	register(w, s, "stat", "File type, byte size and UTC modification time. Optional sha256.", true, w.stat)
+	register(w, s, "read_many", "Read up to 12 UTF-8 ranges in order. Shared bytes 256..16384. Each takes path, start or offset, and limit.", true, w.many)
+	register(w, s, "outline", "Line-numbered declarations. Go parser, heuristic Python, JS/TS and Rust.", true, w.outline)
+	register(w, s, "search_context", "Search with nearby numbered lines (default 2, max 8).", true, w.searchContext)
+	register(w, s, "metrics", "Per-tool calls, errors, mean duration and output bytes for this session.", true, w.metrics)
+	if w.profile == "readonly" {
+		return s
+	}
+	register(w, s, "git_diff", "Git changes under a literal path. Optional staged, summary, context 0..20 and bytes. Use in trusted repositories.", true, w.diff)
+	if w.profile == "workspace" {
+		return s
+	}
+	register(w, s, "exec_async", "Start a non-interactive executable and return job ID. Same limits and permissions as exec.", false, w.startTask)
+	register(w, s, "job", "Poll a job by id. Optional wait_ms (0..30000) or cancel. Results expire after ten minutes or capacity eviction.", false, w.job)
+	register(w, s, "exec", "Run a foreground .exe directly with literal args, no shell or stdin. Inherits server permissions, not confined by file tools. Combined output, nonzero exit is an error. Timeout 30s (max 120), output 8192 bytes (max 16384).", false, w.run)
 	return s
 }
 
 func main() {
+	profile := flag.String("profile", "full", "readonly, workspace or full")
+	flag.Parse()
+	switch *profile {
+	case "readonly", "workspace", "full":
+	default:
+		log.Fatal("unknown profile")
+	}
 	dir, err := os.Getwd()
 	if err != nil {
 		log.Fatal(err)
@@ -100,8 +125,12 @@ func main() {
 		log.Fatal(err)
 	}
 	defer root.Close()
-	w := &workspace{root: root, slots: make(chan struct{}, 4)}
+	w := newWorkspace(root, *profile)
+	defer w.jobs.shutdown()
 	if err := serve(w).Run(context.Background(), &mcp.StdioTransport{}); err != nil {
 		log.Fatal(err)
 	}
+}
+func newWorkspace(root *os.Root, profile string) *workspace {
+	return &workspace{root: root, profile: profile, slots: make(chan struct{}, 4), fileSlots: make(chan struct{}, 4)}
 }

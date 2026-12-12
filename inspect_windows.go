@@ -64,6 +64,7 @@ func (w *workspace) stat(ctx context.Context, in Stat) (string, error) {
 }
 
 type Many struct {
+	Bytes int    `json:"bytes,omitempty"`
 	Files []Read `json:"files"`
 }
 
@@ -71,9 +72,9 @@ func (w *workspace) many(ctx context.Context, in Many) (string, error) {
 	if len(in.Files) > 12 {
 		return "", fmt.Errorf("maximum 12 files")
 	}
-	var b Batch
+	b := Batch{Bytes: in.Bytes}
 	for _, f := range in.Files {
-		b.Items = append(b.Items, item{Op: "read", Offset: f.Offset, List: List{Path: f.Path, Start: f.Start, Limit: f.Limit}})
+		b.Items = append(b.Items, item{Op: "read", Bytes: f.Bytes, Offset: f.Offset, List: List{Path: f.Path, Start: f.Start, Limit: f.Limit}})
 	}
 	return w.batch(ctx, b)
 }
@@ -131,8 +132,11 @@ func (w *workspace) outline(ctx context.Context, in Outline) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return w.cachedOutline(ctx, n, strings.ToLower(path.Ext(n)), data, p)
+}
+func renderOutline(ctx context.Context, n, ext string, data []byte, p *page) (string, error) {
 	var re *regexp.Regexp
-	switch strings.ToLower(path.Ext(n)) {
+	switch ext {
 	case ".go":
 		if len(data) > 2<<20 {
 			return "", fmt.Errorf("Go outline limited to 2 MiB")

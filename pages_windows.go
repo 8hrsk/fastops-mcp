@@ -47,8 +47,22 @@ func (c *positions) save(name string, p checkpoint) {
 	c.entries[name] = p
 }
 
+func fileBudget(n int) (int, error) {
+	if n == 0 {
+		return maxBytes, nil
+	}
+	if n < 256 || n > maxBytes {
+		return 0, fmt.Errorf("bytes must be 256..16384")
+	}
+	return n, nil
+}
+
 // Offset is an absolute byte position. Line pages keep their original 1-based contract.
 func (w *workspace) read(ctx context.Context, in Read) (string, error) {
+	budget, err := fileBudget(in.Bytes)
+	if err != nil {
+		return "", err
+	}
 	p, err := newPage(in.Start, in.Limit, 120)
 	if err != nil {
 		return "", err
@@ -103,7 +117,7 @@ func (w *workspace) read(ctx context.Context, in Read) (string, error) {
 			continue
 		}
 		b := bytes.TrimSuffix(bytes.TrimSuffix(raw, []byte("\n")), []byte("\r"))
-		if p.count == p.limit || (p.count > 0 && out.Len()+1+len(b) > maxBytes) {
+		if p.count == p.limit || (p.count > 0 && out.Len()+1+len(b) > budget) {
 			if in.Offset == 0 {
 				w.positions.save(name, checkpoint{st, line, pos})
 				fmt.Fprintf(&out, "\n[next start=%d]", line)
@@ -112,10 +126,10 @@ func (w *workspace) read(ctx context.Context, in Read) (string, error) {
 			}
 			break
 		}
-		more := len(b) > maxBytes
+		more := len(b) > budget
 		if more {
-			n := maxBytes
-			for n > 0 && n > maxBytes-4 && !utf8.RuneStart(b[n]) {
+			n := budget
+			for n > 0 && n > budget-4 && !utf8.RuneStart(b[n]) {
 				n--
 			}
 			b = b[:n]

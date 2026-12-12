@@ -3,8 +3,9 @@ import json, os, sys, pathlib, subprocess, tempfile, time, statistics, threading
 base=pathlib.Path(__file__).resolve().parent
 client='--codex' in sys.argv
 project=pathlib.Path.cwd()
-def verify(root):
+def verify(root,profile=None):
     args=[shutil.which("codex"),"app-server","--stdio"] if client else [os.environ.get('FASTOPS_EXE',str(base/'fastops.exe'))]
+    if profile:args.extend(["--profile",profile])
     p=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,cwd=root,creationflags=subprocess.CREATE_NO_WINDOW)
     q=queue.Queue()
     def consume():
@@ -42,7 +43,11 @@ def verify(root):
             rpc('notifications/initialized',{},True)
             names=sorted(t['name'] for t in rpc('tools/list',{})['tools'])
         print('tools',names,flush=True)
-        assert names==sorted('batch exec list read search tree stat read_many outline search_context git_diff'.split())
+        expected=set('batch list read search tree stat read_many outline search_context metrics'.split())
+        if profile!='readonly':expected.add('git_diff')
+        if not profile:expected.update(['exec','exec_async','job'])
+        assert set(names)==expected,names
+        if profile:return
         def call(name,fail=False,**kw):
             if client:r=rpc('mcpServer/tool/call',dict(threadId=tid,server='fastops',tool=name,arguments=kw))
             else:r=rpc('tools/call',dict(name=name,arguments=kw))
@@ -75,6 +80,9 @@ def verify(root):
             (root/'long.txt').write_bytes(('前'*6000+'\r\nend').encode())
             part,cursor=call('read',path='long.txt').rsplit('\n[next offset=',1)
             assert part+call('read',path='long.txt',offset=int(cursor[:-1]))=='前'*6000+'\nend'
+            small=call('read_many',files=[dict(path='long.txt'),dict(path=fn)],bytes=256)
+            assert '[next offset=255]' in small and '[resume at item 2]' in small
+            assert '256' in call('read',fail=True,path=fn,bytes=100)
             (root/'demo.py').write_text('class Demo:\n    def run(self):\n        pass\n',encoding='utf-8')
             (root/'.gitignore').write_text('*.bin\n',encoding='utf-8')
             assert 'mixed.bin' not in call('tree') and 'mixed.bin' in call('tree',all=True)
@@ -85,6 +93,17 @@ def verify(root):
             subprocess.run(['git','init','-q'],cwd=root,check=True)
             subprocess.run(['git','add','demo.py'],cwd=root,check=True)
             assert '+class Demo:' in call('git_diff',staged=True,path='demo.py')
+            def start(script):
+                reply=call('exec_async',program=sys.executable,args=['-I','-c',script])
+                return int(reply.removeprefix('job='))
+            task=start("print('completed')")
+            assert call('job',id=task,wait_ms=15000).splitlines()==['done','completed']
+            task=start("import time;time.sleep(30)")
+            assert call('job',id=task)=='running'
+            assert 'canceled' in call('job',id=task,cancel=True,wait_ms=10000,fail=True)
+            assert 'unknown' in call('job',id=99999,fail=True)
+            counters=call('metrics')
+            assert 'async_run 2 1' in counters and 'avg_ms bytes' in counters and 'demo.py' not in counters
             def py(script,*args,**kw):return call('exec',program=sys.executable,args=['-I','-X','utf8','-c',script,*args],**kw)
             arg='пробелы & | $ "тест"'
             assert py('import sys;print(sys.argv[1])',arg).strip()==arg
@@ -137,4 +156,5 @@ def verify(root):
         except subprocess.TimeoutExpired:p.kill();p.wait()
 if client:verify(project)
 else:
-    with tempfile.TemporaryDirectory(prefix='fastops проверка ') as d:verify(pathlib.Path(d))
+    with tempfile.TemporaryDirectory(prefix='fastops проверка ') as d:
+        for mode in ('readonly','workspace',None):verify(pathlib.Path(d),mode)
