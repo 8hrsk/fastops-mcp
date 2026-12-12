@@ -76,7 +76,7 @@ func serve(w *workspace) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "fastops", Version: version}, &mcp.ServerOptions{
 		Instructions: "Prefer fastops for local reads, listings, text searches, and direct CLI calls when appropriate. Batch related file requests. Paths relative to " + w.root.Name() + ". Use the normal shell for pipelines or shell syntax. Respect the current tool and workspace permissions."})
 	register(s, "read", "UTF-8 lines, 1-based start, limit 120 by default. Returns next start if more.", true, w.read)
-	register(s, "list", "Sorted names, / for directories. Optional filename glob, start and limit (1-based, default 100).", true, w.list)
+	register(s, "list", "Sorted names, / for directories. Optional filename glob, start and limit (1-based, default 100). Directories over 10,000 entries return an error.", true, w.list)
 	register(s, "search", "Recursive literal UTF-8 search. Optional Go regex and filename glob. Skips .git, node_modules, .venv, binary and files over 8 MiB. No gitignore. Start is match number, default limit 40.", true, w.search)
 	register(s, "batch", "Up to 12 ordered read/list/search requests. Each item takes op and the corresponding file tool parameters. Shared output limit.", true, w.batch)
 	register(s, "exec", "Run a foreground .exe directly with literal args, no shell or stdin. Inherits server permissions, not confined by file tools. Combined output, nonzero exit is an error. Timeout 30s (max 120), output 8192 bytes (max 16384).", false, w.run)
