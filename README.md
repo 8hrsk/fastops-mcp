@@ -44,7 +44,7 @@ Other stdio clients can launch the same executable with no arguments. Set the wo
 | `batch` | `{"items":[{"op":"list"},{"op":"read","path":"go.mod"}]}` | Up to 12 ordered file queries in one call |
 | `exec` | `{"program":"git","args":["status","--short"],"timeout":15}` | Combined stdout and stderr, with errors on nonzero exit |
 
-File tools are read-only and use the server's starting directory as their root. Pages start at 1. Pass the value from `[next start=N]` to continue. File responses have a shared budget of about 16 KiB per call. Long lines may be shortened. Listings of directories containing more than 10,000 entries return an error before sorting, regardless of page size. Search is case-sensitive, accepts `"regex":true` for Go regular expressions and filters basenames with `glob`. It skips nested `.git`, `node_modules` and `.venv` directories, binary data and files over 8 MiB. It does not interpret `.gitignore`.
+File tools are read-only and use the server's starting directory as their root. Pages start at 1. Pass the value from `[next start=N]` to continue. File responses have a shared budget of about 16 KiB per call. For a long line, pass the absolute byte position from `[next offset=N]` as `offset` without `start`. Listings of directories containing more than 10,000 entries return an error before sorting, regardless of page size. Search is case-sensitive, accepts `"regex":true` for Go regular expressions and filters basenames with `glob`. It skips nested `.git`, `node_modules` and `.venv` directories, binary data and files over 8 MiB. It does not interpret `.gitignore`.
 
 **Command permissions.** `exec` runs foreground Windows executables with the server's permissions. Its working directory must be inside the project, but the program can access files outside it. For file-only use, add `enabled_tools = ["read", "list", "search", "batch"]` inside the TOML section above. Commands have no interactive stdin or implicit shell. Up to four run concurrently. The default timeout is 30 seconds, maximum 120. Output keeps the beginning and end when it exceeds `bytes` (default 8192, maximum 16384).
 
@@ -59,6 +59,8 @@ File tools are read-only and use the server's starting directory as their root. 
 [Raw samples](comparison.json) from one Windows 11 x64 machine with an AMD Ryzen 7 3700X, PowerShell 7.6.9 and Codex CLI 0.177.1. Each row uses 11 paired runs after one warm-up pair, alternating the order and checking equivalent results. Each shell call started `pwsh -NoLogo -NoProfile -NonInteractive`. FastOps reused a live Codex app-server connection. These numbers include call overhead and exclude model time and initial MCP startup. They measure short tasks on x64. A persistent shell can also amortize startup.
 
 For the same four files, the default PowerShell table used 451 characters. Both FastOps and `Get-ChildItem -Name` used 63, about **86% less text**. Character counts exclude the protocol envelope. Token savings depend on formatting, tokenizer and workload.
+
+Search checks UTF-8 before returning matches. Traversal stops at 10,000 entries per directory, 100,000 total or excessive depth. Batch items use numbered sections. Failures are marked `error:`, with a partial summary or a tool error if all returned items failed.
 
 ## GitHub Actions and releases
 

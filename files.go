@@ -22,9 +22,10 @@ const (
 )
 
 type Read struct {
-	Path  string `json:"path"`
-	Start int    `json:"start,omitempty"`
-	Limit int    `json:"limit,omitempty"`
+	Offset int64  `json:"offset,omitempty"`
+	Path   string `json:"path"`
+	Start  int    `json:"start,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
 }
 type List struct {
 	Path  string `json:"path,omitempty"`
@@ -38,9 +39,10 @@ type Search struct {
 	List
 }
 type item struct {
-	Op    string `json:"op"`
-	Query string `json:"query,omitempty"`
-	Regex bool   `json:"regex,omitempty"`
+	Offset int64  `json:"offset,omitempty"`
+	Op     string `json:"op"`
+	Query  string `json:"query,omitempty"`
+	Regex  bool   `json:"regex,omitempty"`
 	List
 }
 type Batch struct {
@@ -119,47 +121,6 @@ func readDirBounded(ctx context.Context, dir dirReader) ([]fs.DirEntry, error) {
 	}
 }
 
-func (w *workspace) read(ctx context.Context, in Read) (string, error) {
-	p, err := newPage(in.Start, in.Limit, 120)
-	if err != nil {
-		return "", err
-	}
-	name, err := w.local(in.Path)
-	if err != nil {
-		return "", err
-	}
-	f, err := w.root.Open(name)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	if !st.Mode().IsRegular() {
-		return "", fmt.Errorf("expected a regular file")
-	}
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 8192), 8<<20)
-	for scanner.Scan() {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		line := scanner.Bytes()
-		if !utf8.Valid(line) || bytes.IndexByte(line, 0) >= 0 {
-			return "", fmt.Errorf("binary or non-UTF-8 file")
-		}
-		if !p.add(string(line)) {
-			break
-		}
-	}
-	if p.count == 1 && p.Len() == 0 {
-		return "(blank line)", scanner.Err()
-	}
-	return p.String(), scanner.Err()
-}
-
 func (w *workspace) list(ctx context.Context, in List) (string, error) {
 	p, err := newPage(in.Start, in.Limit, 100)
 	if err != nil {
@@ -222,17 +183,13 @@ func (w *workspace) search(ctx context.Context, in Search) (string, error) {
 		}
 	}
 	skipped := 0
-	tree := w.root.FS()
+	tree := w.treeFS(ctx)
 	err = fs.WalkDir(tree, name, func(n string, d fs.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if walkErr != nil {
-			if n == name {
-				return walkErr
-			}
-			skipped++
-			return nil
+			return walkErr
 		}
 		if d.IsDir() {
 			if n != name && (d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == ".venv") {
@@ -246,31 +203,18 @@ func (w *workspace) search(ctx context.Context, in Search) (string, error) {
 		if ok, _ := path.Match(in.Glob, d.Name()); in.Glob != "" && !ok {
 			return nil
 		}
-		st, e := d.Info()
-		if e != nil || st.Size() > 8<<20 {
-			skipped++
-			return nil
-		}
-		f, e := w.root.Open(n)
+		data, e := w.textFile(n)
 		if e != nil {
-			if n == name {
-				return e
-			}
 			skipped++
 			return nil
 		}
-		defer f.Close()
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 8192), (8<<20)+1)
+		sc := bufio.NewScanner(bytes.NewReader(data))
+		sc.Buffer(make([]byte, 8192), maxSearchSize+1)
 		for line := 1; sc.Scan(); line++ {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			b := sc.Bytes()
-			if bytes.IndexByte(b, 0) >= 0 || !utf8.Valid(b) {
-				skipped++
-				break
-			}
 			var pos int
 			if re != nil {
 				loc := re.FindIndex(b)
@@ -318,6 +262,7 @@ func (w *workspace) batch(ctx context.Context, b Batch) (string, error) {
 		return "", fmt.Errorf("expected 1..12 items")
 	}
 	var out strings.Builder
+	failed, done := 0, 0
 	for i, it := range b.Items {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -326,7 +271,7 @@ func (w *workspace) batch(ctx context.Context, b Batch) (string, error) {
 		var err error
 		switch it.Op {
 		case "read":
-			s, err = w.read(ctx, Read{it.Path, it.Start, it.Limit})
+			s, err = w.read(ctx, Read{Path: it.Path, Start: it.Start, Limit: it.Limit, Offset: it.Offset})
 		case "list":
 			s, err = w.list(ctx, it.List)
 		case "search":
@@ -341,7 +286,17 @@ func (w *workspace) batch(ctx context.Context, b Batch) (string, error) {
 			fmt.Fprintf(&out, "[resume at item %d]", i+1)
 			break
 		}
+		done++
+		if err != nil {
+			failed++
+		}
 		fmt.Fprintf(&out, "#%d\n%s\n", i+1, s)
+	}
+	if failed == done {
+		return out.String(), fmt.Errorf("all %d returned items failed", done)
+	}
+	if failed > 0 {
+		fmt.Fprintf(&out, "[partial: %d of %d failed]", failed, done)
 	}
 	return out.String(), nil
 }

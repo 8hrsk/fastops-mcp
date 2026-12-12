@@ -68,6 +68,13 @@ def verify(root):
             assert 'binary' in call('read',path='x.bin',fail=True)
             assert call('search',query='^дв',regex=True,start=2,glob='*.txt')==fn+':4:два'
             assert call('batch',items=[dict(op='list',glob='*.txt'),dict(op='read',path=fn,start=4)])=='#1\n'+fn+'\n#2\nдва\n'
+            assert 'all 1' in call('batch',fail=True,items=[dict(op='read',path='missing')])
+            assert 'partial:' in call('batch',items=[dict(op='list'),dict(op='read',path='missing')])
+            (root/'mixed.bin').write_bytes(b'early match\n\x00')
+            assert 'early match' not in call('search',path='mixed.bin',query='early match')
+            (root/'long.txt').write_bytes(('前'*6000+'\r\nend').encode())
+            part,cursor=call('read',path='long.txt').rsplit('\n[next offset=',1)
+            assert part+call('read',path='long.txt',offset=int(cursor[:-1]))=='前'*6000+'\nend'
             def py(script,*args,**kw):return call('exec',program=sys.executable,args=['-I','-X','utf8','-c',script,*args],**kw)
             arg='пробелы & | $ "тест"'
             assert py('import sys;print(sys.argv[1])',arg).strip()==arg
