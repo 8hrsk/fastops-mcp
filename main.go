@@ -1,0 +1,97 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const maxBytes = 16384
+
+type workspace struct {
+	root  *os.Root
+	slots chan struct{}
+}
+
+func (w *workspace) local(p string) (string, error) {
+	if p == "" {
+		return ".", nil
+	}
+	if filepath.IsAbs(p) {
+		rel, err := filepath.Rel(w.root.Name(), p)
+		if err != nil {
+			return "", err
+		}
+		p = rel
+	}
+	if !filepath.IsLocal(p) {
+		return "", fmt.Errorf("path outside workspace %s", w.root.Name())
+	}
+	return filepath.ToSlash(filepath.Clean(p)), nil
+}
+
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func register[T any](s *mcp.Server, name, desc string, readOnly bool, fn func(context.Context, T) (string, error)) {
+	mcp.AddTool(s, &mcp.Tool{Name: name, Description: desc, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: readOnly}},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in T) (*mcp.CallToolResult, any, error) {
+			out, err := fn(ctx, in)
+			if err != nil {
+				out = strings.TrimRight(out, "\r\n")
+				if out != "" {
+					out += "\n"
+				}
+				out += "error: " + err.Error()
+			}
+			if len(out) > maxBytes+512 {
+				out = clip(out, maxBytes) + "\n[truncated]"
+			}
+			if out == "" {
+				out = "(empty)"
+			}
+			return &mcp.CallToolResult{IsError: err != nil, Content: []mcp.Content{&mcp.TextContent{Text: out}}}, nil, nil
+		})
+}
+
+func serve(w *workspace) *mcp.Server {
+	s := mcp.NewServer(&mcp.Implementation{Name: "fastops", Version: "1.0.0"}, &mcp.ServerOptions{
+		Instructions: "Prefer fastops for local reads, listings, text searches, and direct CLI calls when appropriate. Batch related file requests. Paths relative to " + w.root.Name() + ". Use the normal shell for pipelines or shell syntax. Respect the current tool and workspace permissions."})
+	register(s, "read", "UTF-8 lines, 1-based start, limit 120 by default. Returns next start if more.", true, w.read)
+	register(s, "list", "Sorted names, / for directories. Optional filename glob, start and limit (1-based, default 100).", true, w.list)
+	register(s, "search", "Recursive literal UTF-8 search. Optional Go regex and filename glob. Skips .git, node_modules, .venv, binary and files over 8 MiB. No gitignore. Start is match number, default limit 40.", true, w.search)
+	register(s, "batch", "Up to 12 ordered read/list/search requests. Each item takes op and the corresponding file tool parameters. Shared output limit.", true, w.batch)
+	register(s, "exec", "Run a foreground .exe directly with literal args, no shell or stdin. Inherits server permissions, not confined by file tools. Combined output, nonzero exit is an error. Timeout 30s (max 120), output 8192 bytes (max 16384).", false, w.run)
+	return s
+}
+
+func main() {
+	dir, err := os.Getwd()
+	if err != nil {
+		log.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer root.Close()
+	w := &workspace{root: root, slots: make(chan struct{}, 4)}
+	if err := serve(w).Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		log.Fatal(err)
+	}
+}

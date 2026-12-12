@@ -1,0 +1,76 @@
+# FastOps MCP
+
+**English** · [Русский](README.ru.md) · [Windows releases](https://github.com/8hrsk/fastops-mcp/releases/latest)
+
+FastOps is a Windows-only MCP server written in Go. Codex keeps one process open over standard input and output (stdio). File reads, directory listings and text searches run inside that process. External programs run directly with an argument array, so each call avoids starting PowerShell.
+
+[Download x64](https://github.com/8hrsk/fastops-mcp/releases/latest/download/fastops-windows-x64.zip) · [Download ARM64](https://github.com/8hrsk/fastops-mcp/releases/latest/download/fastops-windows-arm64.zip) · [SHA-256 checksums](https://github.com/8hrsk/fastops-mcp/releases/latest/download/SHA256SUMS.txt)
+
+## Install and run
+
+1. Download **x64** for Intel or AMD PCs, or **ARM64** for Windows on Arm. Extract the ZIP to `%LOCALAPPDATA%\FastOps` so that `fastops.exe` sits directly in that directory. The binary needs neither Go nor Python.
+2. With the Codex CLI installed, run the following in PowerShell.
+
+```powershell
+$exe = Join-Path $env:LOCALAPPDATA 'FastOps\fastops.exe'
+if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing $exe" }
+codex mcp add fastops -- "$exe"
+codex mcp get fastops
+```
+
+3. Start a new Codex session in a project folder. If the desktop app still shows the old tool list, restart it. Try **“Use fastops to list the first five entries in this project.”**
+
+Codex starts and stops the server. Running `fastops.exe` manually opens a stdio session that waits for MCP messages. There is no network listener or Windows service.
+
+### Manual configuration
+
+As an alternative to `codex mcp add`, edit `%USERPROFILE%\.codex\config.toml`. Replace the example path with the absolute path to the executable. Edit an existing `fastops` section in place. The 130-second client timeout accommodates the longest supported command.
+
+```toml
+[mcp_servers.fastops]
+command = 'C:\Users\YOUR_NAME\AppData\Local\FastOps\fastops.exe'
+tool_timeout_sec = 130
+```
+
+Other stdio clients can launch the same executable with no arguments. Set the working directory to the project root. To unregister the server from Codex, run `codex mcp remove fastops`.
+
+## Tools
+
+| Tool | Example arguments | Result |
+| --- | --- | --- |
+| `list` | `{"glob":"*.go","limit":10}` | Sorted names, with a trailing slash for directories |
+| `read` | `{"path":"main.go","start":10,"limit":20}` | UTF-8 lines 10–29, if present |
+| `search` | `{"query":"func ","glob":"*.go","limit":8}` | Recursive matches with paths and line numbers |
+| `batch` | `{"items":[{"op":"list"},{"op":"read","path":"go.mod"}]}` | Up to 12 ordered file queries in one call |
+| `exec` | `{"program":"git","args":["status","--short"],"timeout":15}` | Combined stdout and stderr, with errors on nonzero exit |
+
+File tools are read-only and use the server's starting directory as their root. Pages start at 1. Pass the value from `[next start=N]` to continue. File responses have a shared budget of about 16 KiB per call. Long lines may be shortened. Search is case-sensitive, accepts `"regex":true` for Go regular expressions and filters basenames with `glob`. It skips nested `.git`, `node_modules` and `.venv` directories, binary data and files over 8 MiB. It does not interpret `.gitignore`.
+
+**Command permissions.** `exec` runs foreground Windows executables with the server's permissions. Its working directory must be inside the project, but the program can access files outside it. For file-only use, add `enabled_tools = ["read", "list", "search", "batch"]` inside the TOML section above. Commands have no interactive stdin or implicit shell. Up to four run concurrently. The default timeout is 30 seconds, maximum 120. Output keeps the beginning and end when it exceeds `bytes` (default 8192, maximum 16384).
+
+## Measurements
+
+| Operation | Fresh PowerShell | Connected FastOps via Codex | Median speedup |
+| --- | ---: | ---: | ---: |
+| List four Python filenames | 316.896 ms | 1.080 ms | 293× |
+| Read the first two lines | 311.143 ms | 1.098 ms | 283× |
+| Run `git --version` | 316.193 ms | 90.714 ms | 3.5× |
+
+[Raw samples](comparison.json) from one Windows 11 x64 machine with an AMD Ryzen 7 3700X, PowerShell 7.6.9 and Codex CLI 0.177.1. Each row uses 11 paired runs after one warm-up pair, alternating the order and checking equivalent results. Each shell call started `pwsh -NoLogo -NoProfile -NonInteractive`. FastOps reused a live Codex app-server connection. These numbers include call overhead and exclude model time and initial MCP startup. They measure short tasks on x64. A persistent shell can also amortize startup.
+
+For the same four files, the default PowerShell table used 451 characters. Both FastOps and `Get-ChildItem -Name` used 63, about **86% less text**. Character counts exclude the protocol envelope. Token savings depend on formatting, tokenizer and workload.
+
+## Build and verify on Windows
+
+Install Go 1.26 or later and run these commands from the repository root in PowerShell. The build creates both ZIPs and `SHA256SUMS.txt` under `dist` and checks each executable's PE architecture.
+
+```powershell
+.\build.ps1
+go vet ./...
+$env:FASTOPS_EXE = (Resolve-Path .\dist\windows-x64\fastops.exe).Path
+python verify.py
+```
+
+Use `windows-arm64` in the test path on Arm. The smoke test needs Python 3 and Git. It checks all five tools, Unicode paths, output limits, exit codes and process-tree cleanup. The initial release was executed on x64. The ARM64 build was cross-compiled and its PE header checked.
+
+With FastOps registered in Codex and `pwsh` on PATH, run `python verify.py --codex` to test the configured server. Add `--compare` to benchmark the current folder and write `comparison.local.json`. The comparison needs a UTF-8 `.py` file in the working directory. File counts and timings will vary.

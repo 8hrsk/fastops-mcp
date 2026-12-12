@@ -1,0 +1,121 @@
+"""Smoke test fastops with raw MCP, or via a fresh ephemeral Codex app-server."""
+import json, os, sys, pathlib, subprocess, tempfile, time, statistics, threading, queue, shutil
+base=pathlib.Path(__file__).resolve().parent
+client='--codex' in sys.argv
+project=pathlib.Path.cwd()
+def verify(root):
+    args=[shutil.which("codex"),"app-server","--stdio"] if client else [os.environ.get('FASTOPS_EXE',str(base/'fastops.exe'))]
+    p=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,cwd=root,creationflags=subprocess.CREATE_NO_WINDOW)
+    q=queue.Queue()
+    def consume():
+        for line in p.stdout:q.put(json.loads(line))
+        q.put(None)
+    threading.Thread(target=consume,daemon=True).start()
+    serial=0
+    def rpc(method,params=None,note=False):
+        nonlocal serial
+        serial+=1
+        data=dict(jsonrpc='2.0',method=method)
+        if params is not None:data['params']=params
+        if not note:data['id']=serial
+        p.stdin.write(json.dumps(data,ensure_ascii=False).encode()+b'\n');p.stdin.flush()
+        if note:return
+        while True:
+            msg=q.get(timeout=40)
+            if msg is None:raise RuntimeError(('EOF',p.poll()))
+            if msg.get('id')!=serial or 'method' in msg:continue
+            if 'error' in msg:raise RuntimeError(str(msg['error'])[:500])
+            return msg['result']
+    try:
+        info=dict(name="fastops_check",version="1.0")
+        if client:
+            rpc('initialize',dict(clientInfo=info,capabilities=dict(experimentalApi=True)))
+            rpc('initialized',note=True)
+            tid=rpc('thread/start',dict(cwd=str(root),ephemeral=True))['thread']['id']
+            status=rpc('mcpServerStatus/list',dict(threadId=tid,serverName="fastops",detail="toolsAndAuthOnly"))
+            tools=next(s['tools'] for s in status['data'] if s['name']=='fastops')
+            names=sorted(tools)
+        else:
+            rpc('initialize',dict(protocolVersion='2025-11-25',clientInfo=info,capabilities={}))
+            rpc('notifications/initialized',{},True)
+            names=sorted(t['name'] for t in rpc('tools/list',{})['tools'])
+        print('tools',names,flush=True)
+        assert names==['batch','exec','list','read','search']
+        def call(name,fail=False,**kw):
+            if client:r=rpc('mcpServer/tool/call',dict(threadId=tid,server='fastops',tool=name,arguments=kw))
+            else:r=rpc('tools/call',dict(name=name,arguments=kw))
+            s=r['content'][0]['text']
+            if bool(r.get('isError'))!=fail:raise AssertionError((name,s[:200]))
+            return s
+        if client:
+            print('root listing',call('list',limit=3)[:160],flush=True)
+            sample=next(x for x in root.glob('*.py') if x.is_file())
+            expect=sample.read_text(encoding="utf-8").splitlines()[0]
+            assert call('read',path=sample.name,limit=1).splitlines()[0]==expect
+            assert 'git version' in call('exec',program='git',args=['--version'])
+            assert sample.name in call('search',path=sample.name,query=expect or '.',regex=not expect,limit=1)
+            assert '#2' in call('batch',items=[dict(op='list',limit=1),dict(op='read',path=sample.name,limit=1)])
+        else:
+            fn="тест 1.txt"
+            (root/fn).write_text('один\nдва\nтри\nдва',encoding='utf-8')
+            (root/'x.bin').write_bytes(b'\x00abc')
+            assert call('list',glob='*.txt')==fn
+            assert call('read',path=fn,start=2,limit=1)=='два\n[next start=3]'
+            assert call('read',path=str(root/fn),start=4)=='два'
+            assert 'outside' in call('read',path='../outside.txt',fail=True)
+            assert 'binary' in call('read',path='x.bin',fail=True)
+            assert call('search',query='^дв',regex=True,start=2,glob='*.txt')==fn+':4:два'
+            assert call('batch',items=[dict(op='list',glob='*.txt'),dict(op='read',path=fn,start=4)])=='#1\n'+fn+'\n#2\nдва\n'
+            def py(script,*args,**kw):return call('exec',program=sys.executable,args=['-I','-X','utf8','-c',script,*args],**kw)
+            arg='пробелы & | $ "тест"'
+            assert py('import sys;print(sys.argv[1])',arg).strip()==arg
+            assert 'exit status 7' in py('import sys;sys.exit(7)',fail=True)
+            res=py("print('BEGIN'+'x'*50000+'END')",bytes=128)
+            assert res.startswith('BEGIN') and 'omitted' in res and res.strip().endswith('END')
+            assert 'deadline' in py("import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',\"import time,pathlib;time.sleep(1.7);pathlib.Path('leak').touch()\"]);time.sleep(10)",timeout=1,fail=True)
+            time.sleep(1.2)
+            assert not (root/'leak').exists()
+        if client and '--compare' in sys.argv:
+            target=sample.name.replace("'","''")
+            def shell(cmd):
+                return subprocess.check_output([shutil.which("pwsh"),"-NoLogo","-NoProfile","-NonInteractive","-Command",cmd],cwd=root,timeout=20).decode("utf-8-sig").splitlines()
+            print("PowerShell",shell('$PSVersionTable.PSVersion.ToString()')[0])
+            report={}
+            for name,kw,cmd in [
+                ('list',dict(glob='*.py'),"Get-ChildItem -File -Filter '*.py' -Name"),
+                ('read',dict(path=sample.name,limit=2),f"Get-Content -LiteralPath '{target}' -TotalCount 2"),
+                ('exec',dict(program='git',args=['--version']),"git --version")]:
+                vals={'pwsh':[],'codex_mcp':[]}
+                for i in range(12):
+                    outputs={}
+                    for kind in (['pwsh','codex_mcp'] if i%2 else ['codex_mcp','pwsh']):
+                        t=time.perf_counter_ns()
+                        v=shell(cmd) if kind=='pwsh' else call(name,**kw).splitlines()
+                        elapsed=(time.perf_counter_ns()-t)/1e6
+                        if i: vals[kind].append(round(elapsed,3))
+                        if name=='list':v.sort()
+                        if name=='read' and v and v[-1].startswith('[next start='):v.pop()
+                        outputs[kind]=v
+                    assert outputs['pwsh']==outputs['codex_mcp'],name
+                report[name]=vals
+                print(name,{k:statistics.median(v) for k,v in vals.items()},flush=True)
+            table=shell("Get-ChildItem -File -Filter '*.py' | Out-String -Width 180")
+            report['list_chars']={'pwsh_table':len('\n'.join(table)),'fastops':len(call('list',glob='*.py')),'pwsh_names':len('\n'.join(shell("Get-ChildItem -File -Filter '*.py' -Name")))}
+            print(report['list_chars'])
+            (base/'comparison.local.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
+            return
+        for name,kw in [('list',dict(limit=3)),('read',dict(path=sample.name if client else fn,limit=2)),('exec',dict(program='git',args=['--version']))]:
+            times=[]
+            for _ in range(11):
+                t=time.perf_counter_ns()
+                call(name,**kw)
+                times.append((time.perf_counter_ns()-t)/1e6)
+            print(name,round(statistics.median(times),3),'ms',flush=True)
+        print('PASS', 'codex' if client else 'stdio',flush=True)
+    finally:
+        p.stdin.close()
+        try:p.wait(4)
+        except subprocess.TimeoutExpired:p.kill();p.wait()
+if client:verify(project)
+else:
+    with tempfile.TemporaryDirectory(prefix='fastops проверка ') as d:verify(pathlib.Path(d))
