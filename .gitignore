@@ -1,0 +1,6 @@
+/dist/
+/README.txt
+*.exe
+__pycache__/
+*.pyc
+/comparison.local.json
