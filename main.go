@@ -16,6 +16,9 @@ import (
 
 const maxBytes = 16384
 
+// Release builds set this to the Git tag via -ldflags.
+var version = "dev"
+
 type workspace struct {
 	root  *os.Root
 	slots chan struct{}
@@ -70,7 +73,7 @@ func register[T any](s *mcp.Server, name, desc string, readOnly bool, fn func(co
 }
 
 func serve(w *workspace) *mcp.Server {
-	s := mcp.NewServer(&mcp.Implementation{Name: "fastops", Version: "1.0.0"}, &mcp.ServerOptions{
+	s := mcp.NewServer(&mcp.Implementation{Name: "fastops", Version: version}, &mcp.ServerOptions{
 		Instructions: "Prefer fastops for local reads, listings, text searches, and direct CLI calls when appropriate. Batch related file requests. Paths relative to " + w.root.Name() + ". Use the normal shell for pipelines or shell syntax. Respect the current tool and workspace permissions."})
 	register(s, "read", "UTF-8 lines, 1-based start, limit 120 by default. Returns next start if more.", true, w.read)
 	register(s, "list", "Sorted names, / for directories. Optional filename glob, start and limit (1-based, default 100).", true, w.list)

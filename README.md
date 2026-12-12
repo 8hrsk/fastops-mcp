@@ -60,6 +60,12 @@ File tools are read-only and use the server's starting directory as their root. 
 
 For the same four files, the default PowerShell table used 451 characters. Both FastOps and `Get-ChildItem -Name` used 63, about **86% less text**. Character counts exclude the protocol envelope. Token savings depend on formatting, tokenizer and workload.
 
+## GitHub Actions and releases
+
+[Windows CI](https://github.com/8hrsk/fastops-mcp/actions/workflows/windows.yml) runs on branch pushes, pull requests, new tags and manual runs. Separate x64 and ARM64 Windows runners build the ZIPs and run the MCP smoke tests against the extracted programs. The `windows-release` artifact contains both archives and `SHA256SUMS.txt`.
+
+To publish, push a new tag on a commit containing the workflow, for example `git tag v1.0.1` followed by `git push origin v1.0.1`. **Every new tag** triggers a release after both builds and checksum verification pass. The server reports the tag as its version. Branch builds and manual runs only produce artifacts.
+
 ## Build and verify on Windows
 
 Install Go 1.26 or later and run these commands from the repository root in PowerShell. The build creates both ZIPs and `SHA256SUMS.txt` under `dist` and checks each executable's PE architecture.

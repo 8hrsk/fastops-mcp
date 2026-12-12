@@ -1,0 +1,125 @@
+name: Windows CI and releases
+
+on:
+  push:
+    branches: ['**']
+    tags: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Windows ${{ matrix.arch }}
+    if: github.event_name != 'push' || !github.event.deleted
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            goarch: amd64
+          - arch: arm64
+            runner: windows-11-arm
+            goarch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      ARCH: ${{ matrix.arch }}
+      EXPECTED_GOARCH: ${{ matrix.goarch }}
+      FASTOPS_EXPECT_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.x'
+          architecture: ${{ matrix.arch }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.arch }}
+      - name: Check native toolchain and dependencies
+        run: |
+          if ((go env GOHOSTARCH) -ne $env:EXPECTED_GOARCH) { throw 'Unexpected Go host architecture' }
+          go mod download
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go mod verify
+      - run: go vet ./...
+      - run: go test -count=1 -v ./...
+      - name: Build and verify PE architecture
+        run: ./build.ps1 -Architecture $env:ARCH -Version $env:FASTOPS_EXPECT_VERSION
+      - name: Test packaged MCP server over stdio
+        run: |
+          Expand-Archive -LiteralPath "dist/fastops-windows-$env:ARCH.zip" -DestinationPath smoke
+          $env:FASTOPS_EXE = (Resolve-Path 'smoke/fastops.exe').Path
+          python -X utf8 verify.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tested-${{ matrix.arch }}
+          path: |
+            dist/fastops-windows-${{ matrix.arch }}.zip
+            dist/SHA256SUMS-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  package:
+    name: Verify release archives
+    needs: test
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tested-*
+          merge-multiple: true
+          path: dist
+      - name: Check both SHA-256 digests and combine them
+        working-directory: dist
+        run: |
+          $checksums = foreach ($arch in 'x64', 'arm64') {
+            $name = "fastops-windows-$arch.zip"
+            $hash = (Get-FileHash -LiteralPath $name -Algorithm SHA256).Hash.ToLowerInvariant()
+            $line = "$hash  $name"
+            if ((Get-Content -LiteralPath "SHA256SUMS-$arch.txt" -Raw).Trim() -cne $line) {
+              throw "Checksum mismatch for $name"
+            }
+            $line
+          }
+          $checksums | Set-Content -LiteralPath SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-release
+          path: |
+            dist/fastops-windows-*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish GitHub release
+    needs: package
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && !github.event.deleted
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-release
+          path: dist
+      - name: Publish the tested files for the existing tag
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $ref = [Uri]::EscapeDataString("refs/tags/$tag")
+          $commit = gh api "repos/$env:GITHUB_REPOSITORY/commits/$ref" --jq .sha
+          if ($LASTEXITCODE -ne 0 -or $commit -ne $env:GITHUB_SHA) { throw 'Tag no longer points to the tested commit' }
+          gh release create --repo "$env:GITHUB_REPOSITORY" --verify-tag --generate-notes --title "FastOps MCP $tag for Windows" -- "$tag" fastops-windows-x64.zip fastops-windows-arm64.zip SHA256SUMS.txt

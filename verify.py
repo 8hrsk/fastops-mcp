@@ -36,7 +36,9 @@ def verify(root):
             tools=next(s['tools'] for s in status['data'] if s['name']=='fastops')
             names=sorted(tools)
         else:
-            rpc('initialize',dict(protocolVersion='2025-11-25',clientInfo=info,capabilities={}))
+            init=rpc('initialize',dict(protocolVersion='2025-11-25',clientInfo=info,capabilities={}))
+            if expected:=os.environ.get('FASTOPS_EXPECT_VERSION'):
+                assert init['serverInfo']['version']==expected,init['serverInfo']
             rpc('notifications/initialized',{},True)
             names=sorted(t['name'] for t in rpc('tools/list',{})['tools'])
         print('tools',names,flush=True)
