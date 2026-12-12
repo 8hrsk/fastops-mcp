@@ -34,15 +34,19 @@ type List struct {
 	Limit int    `json:"limit,omitempty"`
 }
 type Search struct {
-	Query string `json:"query"`
-	Regex bool   `json:"regex,omitempty"`
+	Context int    `json:"context,omitempty"`
+	All     bool   `json:"all,omitempty"`
+	Query   string `json:"query"`
+	Regex   bool   `json:"regex,omitempty"`
 	List
 }
 type item struct {
-	Offset int64  `json:"offset,omitempty"`
-	Op     string `json:"op"`
-	Query  string `json:"query,omitempty"`
-	Regex  bool   `json:"regex,omitempty"`
+	Context int    `json:"context,omitempty"`
+	All     bool   `json:"all,omitempty"`
+	Offset  int64  `json:"offset,omitempty"`
+	Op      string `json:"op"`
+	Query   string `json:"query,omitempty"`
+	Regex   bool   `json:"regex,omitempty"`
 	List
 }
 type Batch struct {
@@ -183,20 +187,10 @@ func (w *workspace) search(ctx context.Context, in Search) (string, error) {
 		}
 	}
 	skipped := 0
-	tree := w.treeFS(ctx)
-	err = fs.WalkDir(tree, name, func(n string, d fs.DirEntry, walkErr error) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() {
-			if n != name && (d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == ".venv") {
-				return fs.SkipDir
-			}
-			return nil
-		}
+	if in.Context < 0 || in.Context > 8 {
+		return "", fmt.Errorf("context must be 0..8")
+	}
+	err = w.walk(ctx, name, in.All, func(n string, d fs.DirEntry) error {
 		if !d.Type().IsRegular() {
 			return nil
 		}
@@ -210,7 +204,14 @@ func (w *workspace) search(ctx context.Context, in Search) (string, error) {
 		}
 		sc := bufio.NewScanner(bytes.NewReader(data))
 		sc.Buffer(make([]byte, 8192), maxSearchSize+1)
+		next := 0
 		for line := 1; sc.Scan(); line++ {
+			begin := next
+			if nl := bytes.IndexByte(data[begin:], '\n'); nl >= 0 {
+				next = begin + nl + 1
+			} else {
+				next = len(data)
+			}
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -242,7 +243,11 @@ func (w *workspace) search(ctx context.Context, in Search) (string, error) {
 					s = clip(s, 400) + "…"
 				}
 			}
-			if !p.add(fmt.Sprintf("%s:%d:%s", n, line, s)) {
+			hit := fmt.Sprintf("%s:%d:%s", n, line, s)
+			if in.Context > 0 {
+				hit = around(data, begin, next, line, in.Context, hit)
+			}
+			if !p.add(hit) {
 				return fs.SkipAll
 			}
 		}
@@ -275,7 +280,7 @@ func (w *workspace) batch(ctx context.Context, b Batch) (string, error) {
 		case "list":
 			s, err = w.list(ctx, it.List)
 		case "search":
-			s, err = w.search(ctx, Search{it.Query, it.Regex, it.List})
+			s, err = w.search(ctx, Search{Query: it.Query, Regex: it.Regex, List: it.List, Context: it.Context, All: it.All})
 		default:
 			err = fmt.Errorf("unknown file operation")
 		}
@@ -299,4 +304,30 @@ func (w *workspace) batch(ctx context.Context, b Batch) (string, error) {
 		fmt.Fprintf(&out, "[partial: %d of %d failed]", failed, done)
 	}
 	return out.String(), nil
+}
+
+func around(data []byte, begin, next, line, count int, hit string) string {
+	var before, after string
+	for i := 1; i <= count && begin > 0; i++ {
+		end := begin - 1
+		begin = bytes.LastIndexByte(data[:end], '\n') + 1
+		before = fmt.Sprintf(" %d %s\n", line-i, clip(strings.TrimSuffix(string(data[begin:end]), "\r"), 300)) + before
+	}
+	for i := 1; i <= count && next < len(data); i++ {
+		end := bytes.IndexByte(data[next:], '\n')
+		if end < 0 {
+			end = len(data)
+		} else {
+			end += next
+		}
+		after += fmt.Sprintf("\n %d %s", line+i, clip(strings.TrimSuffix(string(data[next:end]), "\r"), 300))
+		next = end + 1
+	}
+	return before + hit + after
+}
+func (w *workspace) searchContext(ctx context.Context, in Search) (string, error) {
+	if in.Context == 0 {
+		in.Context = 2
+	}
+	return w.search(ctx, in)
 }

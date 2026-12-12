@@ -42,9 +42,15 @@ Other stdio clients can launch the same executable with no arguments. Set the wo
 | `read` | `{"path":"main.go","start":10,"limit":20}` | UTF-8 lines 10–29, if present |
 | `search` | `{"query":"func ","glob":"*.go","limit":8}` | Recursive matches with paths and line numbers |
 | `batch` | `{"items":[{"op":"list"},{"op":"read","path":"go.mod"}]}` | Up to 12 ordered file queries in one call |
+| `tree` | `{"depth":2}` | Compact indented workspace tree, depth 1–32 |
+| `stat` | `{"path":"go.mod","sha256":true}` | Type, size, UTC modification time and optional digest |
+| `read_many` | `{"files":[{"path":"go.mod"},{"path":"main.go","start":4,"limit":6}]}` | Up to 12 ranges in request order |
+| `outline` | `{"path":"main.go"}` | Go declarations (parser, 2 MiB limit) or heuristic Python, JS/TS and Rust declarations |
+| `search_context` | `{"query":"func main","context":3}` | Matches with up to 8 adjacent lines per side |
+| `git_diff` | `{"staged":true,"path":"main.go","context":2}` | Tracked changes in a trusted Git repository. Use `summary` for diff statistics |
 | `exec` | `{"program":"git","args":["status","--short"],"timeout":15}` | Combined stdout and stderr, with errors on nonzero exit |
 
-File tools are read-only and use the server's starting directory as their root. Pages start at 1. Pass the value from `[next start=N]` to continue. File responses have a shared budget of about 16 KiB per call. For a long line, pass the absolute byte position from `[next offset=N]` as `offset` without `start`. Listings of directories containing more than 10,000 entries return an error before sorting, regardless of page size. Search is case-sensitive, accepts `"regex":true` for Go regular expressions and filters basenames with `glob`. It skips nested `.git`, `node_modules` and `.venv` directories, binary data and files over 8 MiB. It does not interpret `.gitignore`.
+File tools are read-only and use the server's starting directory as their root. Pages start at 1. Pass the value from `[next start=N]` to continue. File responses have a shared budget of about 16 KiB per call. For a long line, pass the absolute byte position from `[next offset=N]` as `offset` without `start`. Listings of directories containing more than 10,000 entries return an error before sorting, regardless of page size. Search is case-sensitive, accepts `"regex":true` for Go regular expressions and filters basenames with `glob`. It skips nested `.git`, `node_modules` and `.venv` directories, binary data and files over 8 MiB. Tree and recursive search use common nested `.gitignore` rules (globs, `/`, `**`, directory rules and `!`). Use `all:true` to bypass these rules. Built-in directory exclusions stay active. This subset does not read global Git excludes.
 
 **Command permissions.** `exec` runs foreground Windows executables with the server's permissions. Its working directory must be inside the project, but the program can access files outside it. For file-only use, add `enabled_tools = ["read", "list", "search", "batch"]` inside the TOML section above. Commands have no interactive stdin or implicit shell. Up to four run concurrently. The default timeout is 30 seconds, maximum 120. Output keeps the beginning and end when it exceeds `bytes` (default 8192, maximum 16384).
 
@@ -66,7 +72,7 @@ Search checks UTF-8 before returning matches. Traversal stops at 10,000 entries 
 
 [Windows CI](https://github.com/8hrsk/fastops-mcp/actions/workflows/windows.yml) runs on branch pushes, pull requests, new tags and manual runs. Separate x64 and ARM64 Windows runners build the ZIPs and run the MCP smoke tests against the extracted programs. The `windows-release` artifact contains both archives and `SHA256SUMS.txt`.
 
-To publish, push a new tag on a commit containing the workflow, for example `git tag v1.0.1` followed by `git push origin v1.0.1`. **Every new tag** triggers a release after both builds and checksum verification pass. The server reports the tag as its version. Branch builds and manual runs only produce artifacts.
+To publish, push a new tag on a commit containing the workflow, for example `git tag v1.2.0` followed by `git push origin v1.2.0`. **Every new tag** triggers a release after both builds and checksum verification pass. The server reports the tag as its version. Branch builds and manual runs only produce artifacts.
 
 ## Build and verify on Windows
 
@@ -79,6 +85,6 @@ $env:FASTOPS_EXE = (Resolve-Path .\dist\windows-x64\fastops.exe).Path
 python verify.py
 ```
 
-Use `windows-arm64` in the test path on Arm. The smoke test needs Python 3 and Git. It checks all five tools, Unicode paths, output limits, exit codes and process-tree cleanup. The initial release was executed on x64. The ARM64 build was cross-compiled and its PE header checked.
+Use `windows-arm64` in the test path on Arm. The smoke test needs Python 3 and Git. It checks the MCP tools, Unicode paths, output limits, exit codes and process-tree cleanup. GitHub Actions runs the packaged executable on both native architectures.
 
 With FastOps registered in Codex and `pwsh` on PATH, run `python verify.py --codex` to test the configured server. Add `--compare` to benchmark the current folder and write `comparison.local.json`. The comparison needs a UTF-8 `.py` file in the working directory. File counts and timings will vary.

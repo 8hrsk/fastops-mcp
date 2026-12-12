@@ -42,7 +42,7 @@ def verify(root):
             rpc('notifications/initialized',{},True)
             names=sorted(t['name'] for t in rpc('tools/list',{})['tools'])
         print('tools',names,flush=True)
-        assert names==['batch','exec','list','read','search']
+        assert names==sorted('batch exec list read search tree stat read_many outline search_context git_diff'.split())
         def call(name,fail=False,**kw):
             if client:r=rpc('mcpServer/tool/call',dict(threadId=tid,server='fastops',tool=name,arguments=kw))
             else:r=rpc('tools/call',dict(name=name,arguments=kw))
@@ -75,6 +75,16 @@ def verify(root):
             (root/'long.txt').write_bytes(('前'*6000+'\r\nend').encode())
             part,cursor=call('read',path='long.txt').rsplit('\n[next offset=',1)
             assert part+call('read',path='long.txt',offset=int(cursor[:-1]))=='前'*6000+'\nend'
+            (root/'demo.py').write_text('class Demo:\n    def run(self):\n        pass\n',encoding='utf-8')
+            (root/'.gitignore').write_text('*.bin\n',encoding='utf-8')
+            assert 'mixed.bin' not in call('tree') and 'mixed.bin' in call('tree',all=True)
+            assert 'def run' in call('outline',path='demo.py')
+            assert 'pass' in call('search_context',query='def run',glob='*.py')
+            assert 'sha256=' in call('stat',path='demo.py',sha256=True)
+            assert '#2' in call('read_many',files=[dict(path=fn,limit=1),dict(path='demo.py',start=2)])
+            subprocess.run(['git','init','-q'],cwd=root,check=True)
+            subprocess.run(['git','add','demo.py'],cwd=root,check=True)
+            assert '+class Demo:' in call('git_diff',staged=True,path='demo.py')
             def py(script,*args,**kw):return call('exec',program=sys.executable,args=['-I','-X','utf8','-c',script,*args],**kw)
             arg='пробелы & | $ "тест"'
             assert py('import sys;print(sys.argv[1])',arg).strip()==arg
