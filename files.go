@@ -7,11 +7,18 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"io/fs"
 	"path"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode/utf8"
+)
+
+const (
+	listReadChunk  = 256
+	maxListEntries = 10_000
 )
 
 type Read struct {
@@ -78,6 +85,40 @@ func (p *page) add(s string) bool {
 	return true
 }
 
+type dirReader interface {
+	ReadDir(int) ([]fs.DirEntry, error)
+}
+
+func readDirBounded(ctx context.Context, dir dirReader) ([]fs.DirEntry, error) {
+	entries := make([]fs.DirEntry, 0, listReadChunk)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		remaining := maxListEntries - len(entries)
+		chunk, err := dir.ReadDir(min(listReadChunk, remaining+1))
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if len(chunk) > remaining {
+			return nil, fmt.Errorf("directory exceeds %d-entry limit", maxListEntries)
+		}
+		entries = append(entries, chunk...)
+		if err != nil {
+			if err != io.EOF {
+				return nil, err
+			}
+			sort.Slice(entries, func(i, j int) bool {
+				return entries[i].Name() < entries[j].Name()
+			})
+			return entries, nil
+		}
+		if len(chunk) == 0 {
+			return nil, io.ErrNoProgress
+		}
+	}
+}
+
 func (w *workspace) read(ctx context.Context, in Read) (string, error) {
 	p, err := newPage(in.Start, in.Limit, 120)
 	if err != nil {
@@ -131,7 +172,12 @@ func (w *workspace) list(ctx context.Context, in List) (string, error) {
 	if _, err = path.Match(in.Glob, ""); err != nil {
 		return "", err
 	}
-	entries, err := fs.ReadDir(w.root.FS(), name)
+	dir, err := w.root.Open(name)
+	if err != nil {
+		return "", err
+	}
+	defer dir.Close()
+	entries, err := readDirBounded(ctx, dir)
 	if err != nil {
 		return "", err
 	}
