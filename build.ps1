@@ -7,7 +7,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if ($env:OS -ne 'Windows_NT') { throw 'FastOps targets Windows only.' }
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'FastOps targets Windows only.' }
 $priorOS, $priorArch, $priorCGO = $env:GOOS, $env:GOARCH, $env:CGO_ENABLED
 Push-Location -LiteralPath $PSScriptRoot
 try {

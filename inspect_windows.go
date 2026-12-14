@@ -106,7 +106,7 @@ func (w *workspace) diff(ctx context.Context, in Diff) (string, error) {
 		args = append(args, "--unified="+strconv.Itoa(*in.Context))
 	}
 	args = append(args, "--", n)
-	return w.run(ctx, Command{Program: "git", Args: args, Bytes: in.Bytes})
+	return w.run(ctx, Command{Program: "git", Args: args, CommandOptions: CommandOptions{Bytes: in.Bytes}})
 }
 
 type Outline struct {

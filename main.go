@@ -82,9 +82,20 @@ func register[T any](w *workspace, s *mcp.Server, name, desc string, readOnly bo
 		})
 }
 
+func (w *workspace) instructions() string {
+	hint := "Prefer FastOps for local files and searches. Use batch or read_many for related reads."
+	switch w.profile {
+	case "workspace":
+		hint += " Use git_diff for changes in trusted repositories."
+	case "full":
+		hint += " Prefer git for Git commands, exec for direct CLI and tests, powershell for pipelines, cmdlets and multiline scripts. Use exec_async and job for background work. Reserve the native terminal for interactive or unsupported operations."
+	}
+	return hint + " Respect permissions. Root: " + w.root.Name()
+}
+
 func serve(w *workspace) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "fastops", Version: version}, &mcp.ServerOptions{
-		Instructions: "Prefer fastops for local reads, listings, text searches, and direct CLI calls when appropriate. Batch related file requests. Paths relative to " + w.root.Name() + ". Use the normal shell for pipelines or shell syntax. Respect the current tool and workspace permissions."})
+		Instructions: w.instructions()})
 	register(w, s, "read", "UTF-8 lines, bytes 256..16384, 1-based start, limit 120 by default. Continue using next start, or absolute byte offset for long lines. Never combine both.", true, w.read)
 	register(w, s, "list", "Sorted names, / for directories. Optional filename glob, start and limit (1-based, default 100). Directories over 10,000 entries return an error.", true, w.list)
 	register(w, s, "search", "Recursive literal UTF-8 search. Optional Go regex and filename glob. Skips .git, node_modules, .venv, binary and files over 8 MiB. Respects .gitignore unless all=true. Optional context 0..8. Start is match number, default limit 40.", true, w.search)
@@ -102,9 +113,11 @@ func serve(w *workspace) *mcp.Server {
 	if w.profile == "workspace" {
 		return s
 	}
-	register(w, s, "exec_async", "Start a non-interactive executable and return job ID. Same limits and permissions as exec.", false, w.startTask)
+	register(w, s, "git", "Run Git directly in a trusted repo. Literal args for status (default -sb), log, branch, diff, fetch, pull, add, commit, push, etc. No pager or terminal prompts. async=true returns a job ID.", false, w.git)
+	register(w, s, "powershell", "Run a PowerShell script, pipeline, cmdlets or .cmd wrapper. Pass multiline script directly. Fresh pwsh (fallback powershell.exe), no profile or prompts. async=true returns a job ID.", false, w.powershell)
+	register(w, s, "exec_async", "Start a background CLI, build or test and return job ID. Same options and limits as exec.", false, w.startTask)
 	register(w, s, "job", "Poll a job by id. Optional wait_ms (0..30000) or cancel. Results expire after ten minutes or capacity eviction.", false, w.job)
-	register(w, s, "exec", "Run a foreground .exe directly with literal args, no shell or stdin. Inherits server permissions, not confined by file tools. Combined output, nonzero exit is an error. Timeout 30s (max 120), output 8192 bytes (max 16384).", false, w.run)
+	register(w, s, "exec", "Run a Windows .exe directly with literal args (go, python, rg, builds, tests). Optional stdin and env. Combined output, nonzero exit is an error. Commands inherit server permissions beyond the workspace.", false, w.run)
 	return s
 }
 

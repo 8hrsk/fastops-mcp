@@ -2,7 +2,7 @@
 
 **English** · [Русский](README.ru.md) · [Windows releases](https://github.com/8hrsk/fastops-mcp/releases/latest)
 
-FastOps is a Windows-only MCP server written in Go. Codex keeps one process open over standard input and output (stdio). File reads, directory listings and text searches run inside that process. External programs run directly with an argument array, so each call avoids starting PowerShell.
+FastOps is a Windows-only MCP server written in Go. Codex keeps one process open over standard input and output (stdio). File reads, directory listings and text searches run inside that process. The `git` and `exec` tools launch programs directly. Use `powershell` for shell syntax.
 
 [Download x64](https://github.com/8hrsk/fastops-mcp/releases/latest/download/fastops-windows-x64.zip) · [Download ARM64](https://github.com/8hrsk/fastops-mcp/releases/latest/download/fastops-windows-arm64.zip) · [SHA-256 checksums](https://github.com/8hrsk/fastops-mcp/releases/latest/download/SHA256SUMS.txt)
 
@@ -48,11 +48,23 @@ Other stdio clients can launch the same executable with no arguments. Set the wo
 | `outline` | `{"path":"main.go"}` | Go declarations (parser, 2 MiB limit) or heuristic Python, JS/TS and Rust declarations |
 | `search_context` | `{"query":"func main","context":3}` | Matches with up to 8 adjacent lines per side |
 | `git_diff` | `{"staged":true,"path":"main.go","context":2}` | Tracked changes in a trusted Git repository. Use `summary` for diff statistics |
-| `exec` | `{"program":"git","args":["status","--short"],"timeout":15}` | Combined stdout and stderr, with errors on nonzero exit |
+| `git` | `{"args":["log","-3","--oneline"]}` | Direct Git with literal arguments. Empty request runs `git status -sb` |
+| `powershell` | `{"script":"1..5 \| Where-Object { $_ % 2 }"}` | Multiline scripts, pipelines and cmdlets |
+| `exec` | `{"program":"go","args":["test","./..."],"env":{"CGO_ENABLED":"0"}}` | Direct executable with literal arguments, combined output and error on nonzero exit |
 
 File tools are read-only and use the server's starting directory as their root. Pages start at 1. Pass the value from `[next start=N]` to continue. File responses have a shared budget of about 16 KiB per call. For a long line, pass the absolute byte position from `[next offset=N]` as `offset` without `start`. Listings of directories containing more than 10,000 entries return an error before sorting, regardless of page size. Search is case-sensitive, accepts `"regex":true` for Go regular expressions and filters basenames with `glob`. It skips nested `.git`, `node_modules` and `.venv` directories, binary data and files over 8 MiB. Tree and recursive search use common nested `.gitignore` rules (globs, `/`, `**`, directory rules and `!`). Use `all:true` to bypass these rules. Built-in directory exclusions stay active. This subset does not read global Git excludes.
 
-**Command permissions.** `exec` runs foreground Windows executables with the server's permissions. Its working directory must be inside the project, but the program can access files outside it. For file-only use, add `enabled_tools = ["read", "list", "search", "batch"]` inside the TOML section above. Commands have no interactive stdin or implicit shell. Up to four run concurrently. The default timeout is 30 seconds, maximum 120. Output keeps the beginning and end when it exceeds `bytes` (default 8192, maximum 16384).
+**Command permissions.** `exec`, `exec_async`, `git` and `powershell` run programs with the server's permissions. Its working directory must be inside the project, but the program can access files outside it. For file-only use, add `enabled_tools = ["read", "list", "search", "batch"]` inside the TOML section above. Commands have no interactive stdin or implicit shell. Up to four run concurrently. The default timeout is 30 seconds, maximum 120. Output keeps the beginning and end when it exceeds `bytes` (default 8192, maximum 16384).
+
+### Choosing tools in Codex
+
+The full profile advertises the preferred commands at startup. For a stronger preference, add the following guidance to your project’s `AGENTS.md` or to `%USERPROFILE%\.codex\AGENTS.md` for all projects.
+
+> On Windows, check FastOps first for local work. Prefer its file tools, `git` for Git, `exec` for other executables and `powershell` for pipelines or scripts. Use the regular terminal when interaction or unsupported features are required. Respect permissions and project rules.
+
+All command tools share the limits above. Pass exact UTF-8 `stdin` (up to 1 MiB, no added newline) and per-process `env` overrides. Executable lookup uses the server PATH. Use `async=true` on `git` or `powershell` and poll with `job`. Git disables the pager and terminal prompts. Use trusted repositories only. Git hooks and external helpers may still require interaction.
+
+PowerShell starts a fresh `pwsh.exe` (fallback `powershell.exe`) with no profile, UTF-8 console I/O and `$ErrorActionPreference = 'Stop'`. Combine related steps in one script to pay startup cost once. Check `$LASTEXITCODE` explicitly when a native program's exit code matters. For example, pass `{"script":"git status -sb; exit $LASTEXITCODE"}`. For this simple command, `git` with `{}` is faster.
 
 ## Measurements
 
@@ -68,6 +80,8 @@ For the same four files, the default PowerShell table used 451 characters. Both 
 
 Search checks UTF-8 before returning matches. Traversal stops at 10,000 entries per directory, 100,000 total or excessive depth. Batch items use numbered sections. Failures are marked `error:`, with a partial summary or a tool error if all returned items failed.
 
+When the working directory contains `.git`, `verify.py --codex --compare` also times `git status -sb` through the two MCP tools. A local Windows x64 run with PowerShell 7.6.9 gave medians of **99.5 ms** for `git` and **381.0 ms** for `powershell` (11 alternating pairs after warm-up, identical output). This measures the cost of starting a shell. Existing direct calls via `exec` also avoid that cost.
+
 ## Session controls
 
 - `exec_async` accepts the same arguments as `exec` and returns `job=1`. Call `job` with `{"id":1,"wait_ms":1000}` to poll or `{"id":1,"cancel":true}` to stop it. A completed command returns `done` followed by output, or an MCP error on failure. Jobs belong to one connection. Results expire after ten minutes or earlier if the 32-job store fills. The four-command limit and 120-second maximum still apply.
@@ -77,7 +91,7 @@ Search checks UTF-8 before returning matches. Traversal stops at 10,000 entries 
 
 ### Access profiles
 
-Add `args = ["--profile", "readonly"]` under `[mcp_servers.fastops]` and restart the client. Choose `readonly` for file tools and metrics, `workspace` to also allow Git diff in trusted repositories, or `full` (the default) for all 14 tools. Profiles control which tools are registered. Programs launched in full mode inherit server permissions.
+Add `args = ["--profile", "readonly"]` under `[mcp_servers.fastops]` and restart the client. Choose `readonly` for file tools and metrics, `workspace` to also allow Git diff in trusted repositories, or `full` (the default) for all 16 tools. Profiles control which tools are registered. Programs launched in full mode inherit server permissions.
 
 ## GitHub Actions and releases
 

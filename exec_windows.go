@@ -14,11 +14,35 @@ import (
 )
 
 type Command struct {
+	CommandOptions
 	Program string   `json:"program"`
 	Args    []string `json:"args,omitempty"`
-	Cwd     string   `json:"cwd,omitempty"`
-	Timeout int      `json:"timeout,omitempty" jsonschema:"seconds"`
-	Bytes   int      `json:"bytes,omitempty"`
+}
+
+type CommandOptions struct {
+	Cwd     string            `json:"cwd,omitempty" jsonschema:"Directory within workspace"`
+	Timeout int               `json:"timeout,omitempty" jsonschema:"Seconds 1..120 (default 30)"`
+	Bytes   int               `json:"bytes,omitempty" jsonschema:"Output bytes 1..16384 (default 8192)"`
+	Stdin   string            `json:"stdin,omitempty" jsonschema:"Exact UTF-8 input up to 1 MiB"`
+	Env     map[string]string `json:"env,omitempty" jsonschema:"Environment overrides for this process only"`
+}
+
+func (in CommandOptions) validate() error {
+	if in.Timeout < 0 || in.Timeout > 120 || in.Bytes < 0 || in.Bytes > maxBytes {
+		return fmt.Errorf("timeout 1..120 seconds, bytes 1..16384")
+	}
+	if len(in.Stdin) > 1<<20 {
+		return fmt.Errorf("stdin exceeds 1 MiB")
+	}
+	seen := make(map[string]bool, len(in.Env))
+	for key, value := range in.Env {
+		k := strings.ToUpper(key)
+		if key == "" || strings.ContainsAny(key, "=\x00") || strings.ContainsRune(value, 0) || seen[k] {
+			return fmt.Errorf("invalid or duplicate environment variable")
+		}
+		seen[k] = true
+	}
+	return nil
 }
 
 // os/exec serializes writes when stdout and stderr share this same writer.
@@ -85,14 +109,14 @@ func attachAndResume(job windows.Handle, pid uint32) error {
 }
 
 func (w *workspace) run(ctx context.Context, in Command) (string, error) {
+	if err := in.validate(); err != nil {
+		return "", err
+	}
 	if in.Timeout == 0 {
 		in.Timeout = 30
 	}
 	if in.Bytes == 0 {
 		in.Bytes = 8192
-	}
-	if in.Timeout < 1 || in.Timeout > 120 || in.Bytes < 1 || in.Bytes > maxBytes {
-		return "", fmt.Errorf("timeout 1..120 seconds, bytes 1..16384")
 	}
 	dir, err := w.local(in.Cwd)
 	if err != nil {
@@ -137,6 +161,16 @@ func (w *workspace) run(ctx context.Context, in Command) (string, error) {
 	}
 	c := exec.CommandContext(ctx, prog, in.Args...)
 	c.Dir = cwd
+	if in.Stdin != "" {
+		c.Stdin = strings.NewReader(in.Stdin)
+	}
+	if len(in.Env) > 0 {
+		// os/exec keeps the last value for each case-insensitive Windows key.
+		c.Env = c.Environ()
+		for key, value := range in.Env {
+			c.Env = append(c.Env, key+"="+value)
+		}
+	}
 	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_SUSPENDED | windows.CREATE_NO_WINDOW}
 	out := &capture{limit: in.Bytes}
 	c.Stdout = out

@@ -83,6 +83,9 @@ func (s *taskStore) shutdown() {
 	s.wg.Wait()
 }
 func (w *workspace) startTask(ctx context.Context, in Command) (string, error) {
+	if err := in.validate(); err != nil {
+		return "", err
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}

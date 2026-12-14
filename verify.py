@@ -45,7 +45,11 @@ def verify(root,profile=None):
         print('tools',names,flush=True)
         expected=set('batch list read search tree stat read_many outline search_context metrics'.split())
         if profile!='readonly':expected.add('git_diff')
-        if not profile:expected.update(['exec','exec_async','job'])
+        if not profile:expected.update(['exec','exec_async','job','git','powershell'])
+        if not client:
+            hint=init['instructions']
+            assert ('powershell' in hint)==(profile is None),hint
+            assert 'normal shell' not in hint
         assert set(names)==expected,names
         if profile:return
         def call(name,fail=False,**kw):
@@ -54,6 +58,9 @@ def verify(root,profile=None):
             s=r['content'][0]['text']
             if bool(r.get('isError'))!=fail:raise AssertionError((name,s[:200]))
             return s
+        assert 'git version' in call('git',args=['--version'])
+        pipeline='$items = 1..5\n$items | Where-Object { $_ % 2 } | ForEach-Object { "тест $_" }'
+        assert call('powershell',script=pipeline).splitlines()==['тест 1','тест 3','тест 5']
         if client:
             print('root listing',call('list',limit=3)[:160],flush=True)
             sample=next(x for x in root.glob('*.py') if x.is_file())
@@ -91,8 +98,20 @@ def verify(root,profile=None):
             assert 'sha256=' in call('stat',path='demo.py',sha256=True)
             assert '#2' in call('read_many',files=[dict(path=fn,limit=1),dict(path='demo.py',start=2)])
             subprocess.run(['git','init','-q'],cwd=root,check=True)
-            subprocess.run(['git','add','demo.py'],cwd=root,check=True)
+            call('git',args=['add','--','demo.py'])
+            literal='тест | $PATH & "quoted"'
+            assert call('git',args=['-c','fastops.test='+literal,'config','--get','fastops.test']).strip()==literal
+            expected_hash=subprocess.check_output(['git','hash-object','--stdin'],input=fn.encode(),cwd=root).decode().strip()
+            assert call('git',args=['hash-object','--stdin'],stdin=fn).strip()==expected_hash
             assert '+class Demo:' in call('git_diff',staged=True,path='demo.py')
+            assert 'A  demo.py' in call('git')
+            assert call('git',args=['ls-files','--','demo.py']).strip()=='demo.py'
+            assert 'exit status' in call('git',args=['rev-parse','--verify','refs/heads/missing'],fail=True)
+            assert 'outside' in call('git',cwd='..',fail=True)
+            assert 'outside' in call('powershell',cwd='..',script='1',fail=True)
+            assert 'exit status 7' in call('powershell',script='exit 7',fail=True)
+            assert 'missing-file' in call('powershell',script="Get-Item -LiteralPath 'missing-file'\n'ignored'",fail=True)
+            assert call('powershell',script='[Console]::In.ReadToEnd()',stdin=fn).strip()==fn
             def start(script):
                 reply=call('exec_async',program=sys.executable,args=['-I','-c',script])
                 return int(reply.removeprefix('job='))
@@ -104,9 +123,21 @@ def verify(root,profile=None):
             assert 'unknown' in call('job',id=99999,fail=True)
             counters=call('metrics')
             assert 'async_run 2 1' in counters and 'avg_ms bytes' in counters and 'demo.py' not in counters
+            for name,kwargs,expected_text in [
+                ('git',dict(args=['ls-files']),'demo.py'),
+                ('powershell',dict(script='$env:FASTOPS_TEST_VAR',env={'FASTOPS_TEST_VAR':fn}),fn)]:
+                kwargs['async']=True
+                task=int(call(name,**kwargs).removeprefix('job='))
+                assert call('job',id=task,wait_ms=15000).splitlines()==['done',expected_text]
             def py(script,*args,**kw):return call('exec',program=sys.executable,args=['-I','-X','utf8','-c',script,*args],**kw)
             arg='пробелы & | $ "тест"'
             assert py('import sys;print(sys.argv[1])',arg).strip()==arg
+            assert py('import sys;print(sys.stdin.buffer.read().hex())',stdin=arg).strip()==arg.encode().hex()
+            check_env='import os;print(os.getenv("FASTOPS_TEST_VAR","absent"))'
+            assert py(check_env,env={'FastOps_Test_Var':arg}).strip()==arg
+            assert py(check_env).strip()=='absent'
+            for env in [{'a':'1','A':'2'},{'':'x'},{'x=y':'value'},{'x':'\0'}]:
+                assert 'environment' in py('pass',env=env,fail=True)
             assert 'exit status 7' in py('import sys;sys.exit(7)',fail=True)
             res=py("print('BEGIN'+'x'*50000+'END')",bytes=128)
             assert res.startswith('BEGIN') and 'omitted' in res and res.strip().endswith('END')
@@ -137,6 +168,18 @@ def verify(root,profile=None):
                     assert outputs['pwsh']==outputs['codex_mcp'],name
                 report[name]=vals
                 print(name,{k:statistics.median(v) for k,v in vals.items()},flush=True)
+            if (root/'.git').exists():
+                vals={'git':[],'powershell':[]}
+                for i in range(12):
+                    outputs={}
+                    for kind in (['git','powershell'] if i%2 else ['powershell','git']):
+                        kw={} if kind=='git' else dict(script='git --no-pager status -sb')
+                        t=time.perf_counter_ns()
+                        outputs[kind]=call(kind,**kw).splitlines()
+                        if i:vals[kind].append(round((time.perf_counter_ns()-t)/1e6,3))
+                    assert outputs['git']==outputs['powershell'],'git status changed during comparison'
+                report['git_status']=vals
+                print('git status -sb via Codex MCP',{k:statistics.median(v) for k,v in vals.items()},flush=True)
             table=shell("Get-ChildItem -File -Filter '*.py' | Out-String -Width 180")
             report['list_chars']={'pwsh_table':len('\n'.join(table)),'fastops':len(call('list',glob='*.py')),'pwsh_names':len('\n'.join(shell("Get-ChildItem -File -Filter '*.py' -Name")))}
             print(report['list_chars'])
