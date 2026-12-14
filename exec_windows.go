@@ -3,18 +3,17 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
-	"unsafe"
-
-	"golang.org/x/sys/windows"
 )
 
 type Command struct {
 	CommandOptions
+	Compact bool `json:"compact,omitempty"`
+	summary bool
 	Program string   `json:"program"`
 	Args    []string `json:"args,omitempty"`
 }
@@ -45,7 +44,7 @@ func (in CommandOptions) validate() error {
 	return nil
 }
 
-// os/exec serializes writes when stdout and stderr share this same writer.
+// stdout and stderr share a single pipe.
 type capture struct {
 	head, tail   []byte
 	total, limit int
@@ -76,36 +75,19 @@ func (c *capture) String() string {
 	return strings.ToValidUTF8(string(c.head)+gap+string(c.tail), "�")
 }
 
-// Attach before the first instruction runs, so a timeout also stops descendants.
-func attachAndResume(job windows.Handle, pid uint32) error {
-	proc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, pid)
+func (w *workspace) directory(name string) (string, error) {
+	dir, err := w.local(name)
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer windows.CloseHandle(proc)
-	if err = windows.AssignProcessToJobObject(job, proc); err != nil {
-		return err
-	}
-	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
+	st, err := w.root.Stat(dir)
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer windows.CloseHandle(snap)
-	var t windows.ThreadEntry32
-	t.Size = uint32(unsafe.Sizeof(t))
-	for err = windows.Thread32First(snap, &t); err == nil; err = windows.Thread32Next(snap, &t) {
-		if t.OwnerProcessID != pid {
-			continue
-		}
-		h, e := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, t.ThreadID)
-		if e != nil {
-			return e
-		}
-		defer windows.CloseHandle(h)
-		_, e = windows.ResumeThread(h)
-		return e
+	if !st.IsDir() {
+		return "", fmt.Errorf("cwd must be a directory")
 	}
-	return fmt.Errorf("cannot resume process: %w", err)
+	return filepath.Join(w.root.Name(), dir), nil
 }
 
 func (w *workspace) run(ctx context.Context, in Command) (string, error) {
@@ -118,18 +100,10 @@ func (w *workspace) run(ctx context.Context, in Command) (string, error) {
 	if in.Bytes == 0 {
 		in.Bytes = 8192
 	}
-	dir, err := w.local(in.Cwd)
+	cwd, err := w.directory(in.Cwd)
 	if err != nil {
 		return "", err
 	}
-	st, err := w.root.Stat(dir)
-	if err != nil {
-		return "", err
-	}
-	if !st.IsDir() {
-		return "", fmt.Errorf("cwd must be a directory")
-	}
-	cwd := filepath.Join(w.root.Name(), dir)
 	prog := in.Program
 	if !filepath.IsAbs(prog) && strings.ContainsAny(prog, `\/`) {
 		prog = filepath.Join(cwd, prog)
@@ -143,60 +117,52 @@ func (w *workspace) run(ctx context.Context, in Command) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(in.Timeout)*time.Second)
 	defer cancel()
+	queued := time.Now()
 	select {
 	case w.slots <- struct{}{}:
 		defer func() { <-w.slots }()
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
-	job, err := windows.CreateJobObject(nil, nil)
+
+	w.stats.record("process_queue", queued, 0, nil)
+	if err = ctx.Err(); err != nil {
+		return "", err
+	}
+	c, err := w.launch(cwd, prog, in.Args, in.Env)
 	if err != nil {
 		return "", err
 	}
-	defer windows.CloseHandle(job)
-	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-	if _, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
-		return "", err
-	}
-	c := exec.CommandContext(ctx, prog, in.Args...)
-	c.Dir = cwd
-	if in.Stdin != "" {
-		c.Stdin = strings.NewReader(in.Stdin)
-	}
-	if len(in.Env) > 0 {
-		// os/exec keeps the last value for each case-insensitive Windows key.
-		c.Env = c.Environ()
-		for key, value := range in.Env {
-			c.Env = append(c.Env, key+"="+value)
-		}
-	}
-	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_SUSPENDED | windows.CREATE_NO_WINDOW}
+	defer c.close()
+	defer c.watch(ctx)()
+	started := time.Now()
+	written := make(chan error, 1)
+	go func() {
+		_, e := io.WriteString(c.in, in.Stdin)
+		c.in.Close()
+		written <- e
+	}()
 	out := &capture{limit: in.Bytes}
-	c.Stdout = out
-	c.Stderr = out
-	c.Cancel = func() error { return windows.TerminateJobObject(job, 1) }
-	c.WaitDelay = 2 * time.Second
-	if err = c.Start(); err != nil {
-		return "", err
-	}
-	if err = attachAndResume(job, uint32(c.Process.Pid)); err != nil {
-		c.Process.Kill()
-		c.Wait()
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		return "", err
-	}
-	err = c.Wait()
-	if ctx.Err() != nil {
-		return out.String(), ctx.Err()
+	if in.Compact || in.summary {
+		err = collectLines(c.out, out, in.summary)
+	} else {
+		_, err = io.Copy(out, c.out)
 	}
 	if err != nil {
-		return out.String(), err
+		c.stop()
 	}
-	if out.total == 0 {
+	<-c.done
+	inputErr := <-written
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	} else if c.err != nil {
+		err = c.err
+	} else if err == nil {
+		err = inputErr
+	}
+	w.stats.record("process_run", started, out.total, err)
+	if err == nil && out.total == 0 {
 		return "ok", nil
 	}
-	return out.String(), nil
+	return out.String(), err
 }

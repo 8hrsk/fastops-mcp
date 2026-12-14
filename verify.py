@@ -43,9 +43,9 @@ def verify(root,profile=None):
             rpc('notifications/initialized',{},True)
             names=sorted(t['name'] for t in rpc('tools/list',{})['tools'])
         print('tools',names,flush=True)
-        expected=set('batch list read search tree stat read_many outline search_context metrics'.split())
+        expected=set('batch list read search tree stat read_many outline search_context metrics read_symbol'.split())
         if profile!='readonly':expected.add('git_diff')
-        if not profile:expected.update(['exec','exec_async','job','git','powershell'])
+        if not profile:expected.update('exec exec_async job git powershell git_batch git_summary exec_batch test_summary search_replace'.split())
         if not client:
             hint=init['instructions']
             assert ('powershell' in hint)==(profile is None),hint
@@ -61,6 +61,31 @@ def verify(root,profile=None):
         assert 'git version' in call('git',args=['--version'])
         pipeline='$items = 1..5\n$items | Where-Object { $_ % 2 } | ForEach-Object { "тест $_" }'
         assert call('powershell',script=pipeline).splitlines()==['тест 1','тест 3','тест 5']
+        if shutil.which('pwsh'):
+            assert call('powershell',script=pipeline,persistent=True).splitlines()==['тест 1','тест 3','тест 5']
+            assert call('powershell',script='1+2',persistent=True).strip()=='3'
+            assert 'process_attach' in call('metrics')
+            if not client:
+                # Check reuse deterministically. Treat wall-clock variance as a CI warning.
+                def launches():
+                    return next(int(line.split()[1]) for line in call('metrics').splitlines() if line.startswith('process_create '))
+                before=launches()
+                times={True:[],False:[]}
+                for i in range(3):
+                    for warm in ([True,False] if i%2 else [False,True]):
+                        t=time.perf_counter_ns()
+                        assert call('powershell',script='1+2',persistent=warm).strip()=='3'
+                        times[warm].append((time.perf_counter_ns()-t)/1e6)
+                assert launches()-before==3,'unexpected pwsh process restart'
+                warm_ms,cold_ms=[statistics.median(times[x]) for x in (True,False)]
+                print(f'PowerShell median ms: persistent {warm_ms:.2f}, fresh {cold_ms:.2f}',flush=True)
+                if warm_ms>=cold_ms*0.8:
+                    print('::warning::Persistent PowerShell median reached 80% of fresh startup time')
+                assert 'failed' in call('powershell',script='exit 7',persistent=True,fail=True)
+                assert 'failed' in call('powershell',script='git rev-parse --verify missing-ref-here',persistent=True,fail=True)
+        assert call('exec_batch',commands=[dict(program='git',args=['--version'])]*2,parallel=True).count('git version')==2
+        assert call('git_batch',commands=[['--version'],['--version']]).count('git version')==2
+        assert 'FAIL sample' in call('test_summary',program=sys.executable,args=['-I','-c',"print('FAIL sample');raise SystemExit(1)"],fail=True)
         if client:
             print('root listing',call('list',limit=3)[:160],flush=True)
             sample=next(x for x in root.glob('*.py') if x.is_file())
@@ -94,10 +119,23 @@ def verify(root,profile=None):
             (root/'.gitignore').write_text('*.bin\n',encoding='utf-8')
             assert 'mixed.bin' not in call('tree') and 'mixed.bin' in call('tree',all=True)
             assert 'def run' in call('outline',path='demo.py')
+            assert 'pass' in call('read_symbol',path='demo.py',symbol='Demo.run')
             assert 'pass' in call('search_context',query='def run',glob='*.py')
             assert 'sha256=' in call('stat',path='demo.py',sha256=True)
             assert '#2' in call('read_many',files=[dict(path=fn,limit=1),dict(path='demo.py',start=2)])
+            assert call('read_many',paths=[fn,'demo.py'],limit=1).startswith('#1\nодин\n+2\n#2')
+            assert call('list',sort='size',desc=True,kind='file',limit=1).splitlines()[0]=='long.txt'
+            (root/'f.go').write_text('package f\nfunc Hello() string {return "ok"}\n',encoding='utf-8')
+            assert 'return "ok"' in call('read_symbol',path='f.go',symbol='Hello')
+            params=dict(path=fn,find='два',replace='two')
+            preview=call('search_replace',**params)
+            assert 'matches=2' in preview and 'two' not in (root/fn).read_text('utf-8')
+            digest=preview.split()[0].split('=')[1]
+            assert 'replaced 2' in call('search_replace',**params,sha256=digest,apply=True)
+            assert 'stale' in call('search_replace',**params,sha256=digest,apply=True,fail=True)
+            assert (root/fn).read_text('utf-8').count('two')==2
             subprocess.run(['git','init','-q'],cwd=root,check=True)
+            assert '##' in call('git_summary')
             call('git',args=['add','--','demo.py'])
             literal='тест | $PATH & "quoted"'
             assert call('git',args=['-c','fastops.test='+literal,'config','--get','fastops.test']).strip()==literal
@@ -123,6 +161,9 @@ def verify(root,profile=None):
             assert 'unknown' in call('job',id=99999,fail=True)
             counters=call('metrics')
             assert 'async_run 2 1' in counters and 'avg_ms bytes' in counters and 'demo.py' not in counters
+            call('git',args=['-c','user.name=FastOps Test','-c','user.email=test@example.invalid','commit','--no-gpg-sign','-qm','sample commit'])
+            assert 'sample commit' in call('git_summary',limit=1)
+            assert 'repeated 3' in call('exec',program=sys.executable,args=['-I','-c',"print('line\\n'*4,end='')"],compact=True)
             for name,kwargs,expected_text in [
                 ('git',dict(args=['ls-files']),'demo.py'),
                 ('powershell',dict(script='$env:FASTOPS_TEST_VAR',env={'FASTOPS_TEST_VAR':fn}),fn)]:

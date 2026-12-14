@@ -16,8 +16,10 @@ type GitCommand struct {
 
 type PowerShellCommand struct {
 	CommandOptions
-	Script string `json:"script"`
-	Async  bool   `json:"async,omitempty"`
+	Persistent bool   `json:"persistent,omitempty"`
+	Reset      bool   `json:"reset,omitempty"`
+	Script     string `json:"script"`
+	Async      bool   `json:"async,omitempty"`
 }
 
 func (w *workspace) dispatch(ctx context.Context, cmd Command, async bool) (string, error) {
@@ -56,6 +58,15 @@ func (w *workspace) powershell(ctx context.Context, in PowerShellCommand) (strin
 		return "", fmt.Errorf("expected a non-empty PowerShell script without NUL")
 	}
 	program, err := exec.LookPath("pwsh.exe")
+	if in.Reset && !in.Persistent {
+		return "", fmt.Errorf("reset requires persistent=true")
+	}
+	if in.Persistent {
+		if err != nil {
+			return "", fmt.Errorf("persistent mode requires pwsh.exe: %w", err)
+		}
+		return w.warmShell(ctx, in, program)
+	}
 	if errors.Is(err, exec.ErrNotFound) {
 		program, err = exec.LookPath("powershell.exe")
 	}

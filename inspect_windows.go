@@ -64,18 +64,35 @@ func (w *workspace) stat(ctx context.Context, in Stat) (string, error) {
 }
 
 type Many struct {
-	Bytes int    `json:"bytes,omitempty"`
-	Files []Read `json:"files"`
+	Bytes int      `json:"bytes,omitempty"`
+	Files []Read   `json:"files,omitempty"`
+	Paths []string `json:"paths,omitempty"`
+	Limit int      `json:"limit,omitempty"`
 }
 
 func (w *workspace) many(ctx context.Context, in Many) (string, error) {
+	if len(in.Paths) > 0 {
+		if len(in.Files) > 0 || len(in.Paths) > 12 {
+			return "", fmt.Errorf("use files or 1..12 paths")
+		}
+		for _, n := range in.Paths {
+			in.Files = append(in.Files, Read{Path: n})
+		}
+	}
+	if in.Limit < 0 || in.Limit > 2000 {
+		return "", fmt.Errorf("limit must be 1..2000")
+	}
 	if len(in.Files) > 12 {
 		return "", fmt.Errorf("maximum 12 files")
 	}
 	b := Batch{Bytes: in.Bytes}
 	for _, f := range in.Files {
+		if f.Limit == 0 {
+			f.Limit = in.Limit
+		}
 		b.Items = append(b.Items, item{Op: "read", Bytes: f.Bytes, Offset: f.Offset, List: List{Path: f.Path, Start: f.Start, Limit: f.Limit}})
 	}
+	b.compact = len(in.Paths) > 0
 	return w.batch(ctx, b)
 }
 

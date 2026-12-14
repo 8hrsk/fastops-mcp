@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -23,13 +22,18 @@ const (
 )
 
 type Read struct {
-	Bytes  int    `json:"bytes,omitempty"`
-	Offset int64  `json:"offset,omitempty"`
-	Path   string `json:"path"`
-	Start  int    `json:"start,omitempty"`
-	Limit  int    `json:"limit,omitempty"`
+	compact bool
+	Bytes   int    `json:"bytes,omitempty"`
+	Offset  int64  `json:"offset,omitempty"`
+	Path    string `json:"path"`
+	Start   int    `json:"start,omitempty"`
+	Limit   int    `json:"limit,omitempty"`
 }
 type List struct {
+	Sort   string   `json:"sort,omitempty"`
+	Desc   bool     `json:"desc,omitempty"`
+	Kind   string   `json:"kind,omitempty"`
+	Fields []string `json:"fields,omitempty"`
 	budget int
 	Path   string `json:"path,omitempty"`
 	Glob   string `json:"glob,omitempty"`
@@ -54,8 +58,9 @@ type item struct {
 	List
 }
 type Batch struct {
-	Bytes int    `json:"bytes,omitempty"`
-	Items []item `json:"items"`
+	compact bool
+	Bytes   int    `json:"bytes,omitempty"`
+	Items   []item `json:"items"`
 }
 
 type page struct {
@@ -156,6 +161,9 @@ func (w *workspace) list(ctx context.Context, in List) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if in.Sort != "" || in.Desc || in.Kind != "" || len(in.Fields) > 0 {
+		return detailedList(ctx, entries, in, p)
+	}
 	for _, d := range entries {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -213,34 +221,9 @@ func (w *workspace) search(ctx context.Context, in Search) (string, error) {
 			skipped++
 			return nil
 		}
-		sc := bufio.NewScanner(bytes.NewReader(data))
-		sc.Buffer(make([]byte, 8192), maxSearchSize+1)
-		next := 0
-		for line := 1; sc.Scan(); line++ {
-			begin := next
-			if nl := bytes.IndexByte(data[begin:], '\n'); nl >= 0 {
-				next = begin + nl + 1
-			} else {
-				next = len(data)
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			b := sc.Bytes()
-			var pos int
-			if re != nil {
-				loc := re.FindIndex(b)
-				if loc == nil {
-					continue
-				}
-				pos = loc[0]
-			} else {
-				pos = bytes.Index(b, []byte(in.Query))
-				if pos < 0 {
-					continue
-				}
-			}
-			s := string(b)
+		return w.matches(ctx, data, in.Query, re, func(h hit) bool {
+			line, begin, next, pos := h.line, h.begin, h.next, h.pos
+			s := string(sourceLine(data, begin, next))
 			if len(s) > 400 {
 				start := max(0, pos-120)
 				for start > 0 && start < len(s) && !utf8.RuneStart(s[start]) {
@@ -258,14 +241,8 @@ func (w *workspace) search(ctx context.Context, in Search) (string, error) {
 			if in.Context > 0 {
 				hit = around(data, begin, next, line, in.Context, hit)
 			}
-			if !p.add(hit) {
-				return fs.SkipAll
-			}
-		}
-		if sc.Err() != nil {
-			skipped++
-		}
-		return nil
+			return p.add(hit)
+		})
 	})
 	if skipped != 0 {
 		fmt.Fprintf(p, "\n[skipped %d unreadable, binary or large files]", skipped)
@@ -306,7 +283,7 @@ func (w *workspace) batch(ctx context.Context, b Batch) (string, error) {
 				if it.Bytes != 0 {
 					size = min(it.Bytes, budget)
 				}
-				s, err = w.read(ctx, Read{Bytes: size, Path: it.Path, Start: it.Start, Limit: it.Limit, Offset: it.Offset})
+				s, err = w.read(ctx, Read{compact: b.compact, Bytes: size, Path: it.Path, Start: it.Start, Limit: it.Limit, Offset: it.Offset})
 			case "list":
 				s, err = w.list(ctx, it.List)
 			case "search":

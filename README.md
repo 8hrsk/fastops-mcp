@@ -52,7 +52,7 @@ Other stdio clients can launch the same executable with no arguments. Set the wo
 | `powershell` | `{"script":"1..5 \| Where-Object { $_ % 2 }"}` | Multiline scripts, pipelines and cmdlets |
 | `exec` | `{"program":"go","args":["test","./..."],"env":{"CGO_ENABLED":"0"}}` | Direct executable with literal arguments, combined output and error on nonzero exit |
 
-File tools are read-only and use the server's starting directory as their root. Pages start at 1. Pass the value from `[next start=N]` to continue. File responses have a shared budget of about 16 KiB per call. For a long line, pass the absolute byte position from `[next offset=N]` as `offset` without `start`. Listings of directories containing more than 10,000 entries return an error before sorting, regardless of page size. Search is case-sensitive, accepts `"regex":true` for Go regular expressions and filters basenames with `glob`. It skips nested `.git`, `node_modules` and `.venv` directories, binary data and files over 8 MiB. Tree and recursive search use common nested `.gitignore` rules (globs, `/`, `**`, directory rules and `!`). Use `all:true` to bypass these rules. Built-in directory exclusions stay active. This subset does not read global Git excludes.
+File tools use the server's starting directory as their root. Only `search_replace` in the full profile can edit files directly. Pages start at 1. Pass the value from `[next start=N]` to continue. File responses have a shared budget of about 16 KiB per call. For a long line, pass the absolute byte position from `[next offset=N]` as `offset` without `start`. Listings of directories containing more than 10,000 entries return an error before sorting, regardless of page size. Search is case-sensitive, accepts `"regex":true` for Go regular expressions and filters basenames with `glob`. It skips nested `.git`, `node_modules` and `.venv` directories, binary data and files over 8 MiB. Tree and recursive search use common nested `.gitignore` rules (globs, `/`, `**`, directory rules and `!`). Use `all:true` to bypass these rules. Built-in directory exclusions stay active. This subset does not read global Git excludes.
 
 **Command permissions.** `exec`, `exec_async`, `git` and `powershell` run programs with the server's permissions. Its working directory must be inside the project, but the program can access files outside it. For file-only use, add `enabled_tools = ["read", "list", "search", "batch"]` inside the TOML section above. Commands have no interactive stdin or implicit shell. Up to four run concurrently. The default timeout is 30 seconds, maximum 120. Output keeps the beginning and end when it exceeds `bytes` (default 8192, maximum 16384).
 
@@ -62,11 +62,63 @@ The full profile advertises the preferred commands at startup. For a stronger pr
 
 > On Windows, check FastOps first for local work. Prefer its file tools, `git` for Git, `exec` for other executables and `powershell` for pipelines or scripts. Use the regular terminal when interaction or unsupported features are required. Respect permissions and project rules.
 
-All command tools share the limits above. Pass exact UTF-8 `stdin` (up to 1 MiB, no added newline) and per-process `env` overrides. Executable lookup uses the server PATH. Use `async=true` on `git` or `powershell` and poll with `job`. Git disables the pager and terminal prompts. Use trusted repositories only. Git hooks and external helpers may still require interaction.
+Single-command calls use the limits above. Pass exact UTF-8 `stdin` (up to 1 MiB, no added newline) and per-process `env` overrides. Executable lookup uses the server PATH. Use `async=true` on `git` or `powershell` and poll with `job`. Git disables the pager and terminal prompts. Use trusted repositories only. Git hooks and external helpers may still require interaction.
 
-PowerShell starts a fresh `pwsh.exe` (fallback `powershell.exe`) with no profile, UTF-8 console I/O and `$ErrorActionPreference = 'Stop'`. Combine related steps in one script to pay startup cost once. Check `$LASTEXITCODE` explicitly when a native program's exit code matters. For example, pass `{"script":"git status -sb; exit $LASTEXITCODE"}`. For this simple command, `git` with `{}` is faster.
+By default PowerShell starts a fresh `pwsh.exe` (fallback `powershell.exe`) with no profile, UTF-8 console I/O and `$ErrorActionPreference = 'Stop'`. Combine related steps in one script to pay startup cost once. Check `$LASTEXITCODE` explicitly when a native program's exit code matters. For example, pass `{"script":"git status -sb; exit $LASTEXITCODE"}`. For this simple command, `git` with `{}` is faster.
+
+### New in v1.4.0
+
+| Tool | Example arguments | Behavior |
+| --- | --- | --- |
+| `list` | `{"glob":"*.go","kind":"file","sort":"size","desc":true,"limit":3}` | Sort by name, size or modified. Add `"fields":["size","modified"]` for bytes and UTC timestamps |
+| `read_many` | `{"paths":["main.go","files.go"],"limit":15}` | Shared limit. A trailing `+16` means continue that file at line 16. The original `files` form keeps its markers |
+| `read_symbol` | `{"path":"commands_windows.go","symbol":"workspace.git"}` | Go function, type or method, or indentation-based Python class/function. Up to 2 MiB input and 16 KiB per declaration |
+| `git_summary` | `{"limit":3}` | Short status and recent commits across all refs, queried concurrently |
+| `git_batch` | `{"commands":[["status","-sb"],["log","-1","--oneline"]]}` | Git argument arrays in order |
+| `exec_batch` | `{"commands":[{"program":"go","args":["version"]},{"program":"git","args":["--version"]}],"parallel":true}` | Ordered results. Only use parallel mode for independent commands |
+| `test_summary` | `{"program":"go","args":["test","-v","./..."]}` | Filter test output by common error and summary keywords. Nonzero exit remains an error. Use `exec` for full diagnostics |
+| `search_replace` | `{"path":"notes.txt","find":"old","replace":"new"}` | Preview literal matches. To replace all, repeat with `"apply":true` and the returned `sha256` |
+
+Only `full` can run arbitrary commands or write files. Command batches accept 1–8 entries, split the byte budget equally and have a 120-second total timeout. Sequential batches stop at the first failure. Parallel batches finish independently. Successful changes are never rolled back. `exec` and `exec_async` accept `"compact":true` to fold adjacent repeated log lines.
+
+`search_replace` stages a new file beside the original, rechecks contents and renames it. Use on regular UTF-8 project files up to 8 MiB. Avoid concurrent editors, special permissions, hard links and alternate data streams. A replacement can change file metadata. Review the preview before applying.
+
+For repeated trusted scripts, try `{"script":"Get-Date -Format o","persistent":true}` with `powershell`. Requires pwsh 7 on PATH. Requests run one at a time in fresh runspaces within one process per connection. Variables and functions are scoped to a call, the directory and environment are restored. Process-wide .NET state can persist. Use fresh mode for isolation, explicit `exit`, interactive-style console I/O, `env`, `stdin` or async jobs. In persistent mode an early exit or a nonzero last native exit code fails the request. The host restarts on error, timeout, directory change or `"reset":true`. FastOps never replays failed scripts.
+
+`metrics` separates process queue time, creation, job attachment and runtime. Windows now returns the primary thread handle directly to FastOps, avoiding a system-wide thread scan. The server still attaches the suspended process to a job before resuming it. Search and Go declaration indexes reuse offsets by content digest. Search rechecks files and ignore rules on each walk. CI checks worker reuse and warns if warm latency reaches 80% of fresh startup time.
 
 ## Measurements
+
+### v1.3.0 → v1.4.0
+
+| Task | v1.3.0 (ms) | v1.4.0 (ms) |
+| --- | ---: | ---: |
+| List Go files | 1.322 | 1.262 |
+| Read 9 lines | 1.313 | 1.165 |
+| Read three files | 1.625 | 1.546 |
+| Search | 4.300 | 4.015 |
+| Outline | 1.268 | 1.195 |
+| Git status | 127.828 | 80.477 |
+| Git log | 126.130 | 76.758 |
+| Git diff | 130.306 | 81.885 |
+| Pipeline, persistent in v1.4 | 490.977 | 21.333 |
+| **Nine tasks per round** | 896.239 | 271.341 |
+| Go tests, separate run | 3247.084 | 3090.604 |
+
+Windows 11 x64, Codex CLI 0.177.1, PowerShell 7.6.9 and Go 1.26.0. Both servers ran in one temporary Codex session against a disposable checkout of `20a696d`. After warm-up, 12 rounds alternated versions, shuffled tasks and checked equivalent results. The total is the median of per-round sums. Six separate rounds ran `go test -count=1 ./...` with build caching available. Model and connection time are excluded. [Raw measurements](bench/v1.4.json) and [Go tests](bench/v1.4-tests.json).
+
+v1.4 used `paths` for the three reads and `persistent:true` for the pipeline. The first persistent PowerShell request took 519 ms. With fresh PowerShell the nine-task median was 688 ms. Replacing the pipeline for the three largest Go files with `list` took 1.46 ms and brought the round to 253 ms. Both alternatives were timed after the primary pair in each round.
+
+Compact JSON arguments plus line-ending-normalized response text dropped from 952 to 934 tokens (1.9%). `read_many` dropped from 210 to 188. The local `o200k_base` estimate excludes tool names, schemas and model overhead. Actual billed usage varies.
+
+To reproduce, run the [comparison script](bench/compare.py) from a checkout with Git history. Install Codex CLI, Go, Git, pwsh and Python with `tiktoken`. Pass the paths to both extracted binaries.
+
+```powershell
+python bench/compare.py C:\v1.3.0\fastops.exe C:\v1.4.0\fastops.exe --output dist/paired.json
+python bench/compare.py C:\v1.3.0\fastops.exe C:\v1.4.0\fastops.exe --tests --rounds 6 --output dist/tests.json
+```
+
+### Earlier PowerShell measurements
 
 | Operation | Fresh PowerShell | Connected FastOps via Codex | Median speedup |
 | --- | ---: | ---: | ---: |
@@ -91,7 +143,7 @@ When the working directory contains `.git`, `verify.py --codex --compare` also t
 
 ### Access profiles
 
-Add `args = ["--profile", "readonly"]` under `[mcp_servers.fastops]` and restart the client. Choose `readonly` for file tools and metrics, `workspace` to also allow Git diff in trusted repositories, or `full` (the default) for all 16 tools. Profiles control which tools are registered. Programs launched in full mode inherit server permissions.
+Add `args = ["--profile", "readonly"]` under `[mcp_servers.fastops]` and restart the client. Choose `readonly` for file tools and metrics, `workspace` to also allow Git diff in trusted repositories, or `full` (the default) for all 22 tools. Profiles control which tools are registered. Programs launched in full mode inherit server permissions.
 
 ## GitHub Actions and releases
 

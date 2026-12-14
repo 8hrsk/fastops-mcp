@@ -120,7 +120,11 @@ func (w *workspace) read(ctx context.Context, in Read) (string, error) {
 		if p.count == p.limit || (p.count > 0 && out.Len()+1+len(b) > budget) {
 			if in.Offset == 0 {
 				w.positions.save(name, checkpoint{st, line, pos})
-				fmt.Fprintf(&out, "\n[next start=%d]", line)
+				if in.compact {
+					fmt.Fprintf(&out, "\n+%d", line)
+				} else {
+					fmt.Fprintf(&out, "\n[next start=%d]", line)
+				}
 			} else {
 				fmt.Fprintf(&out, "\n[next offset=%d]", pos)
 			}
